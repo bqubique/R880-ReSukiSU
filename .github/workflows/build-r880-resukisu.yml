@@ -837,7 +837,7 @@ jobs:
           import sys
           from pathlib import Path
 
-          EXPECTED_BANNER = b"Linux version 5.15.180-33003255-abR880XXS2JZE1 "
+          EXPECTED_VERSION = b"5.15.180-33003255-abR880XXS2JZE1"
           BOOT_PART_SIZE = 37748736
           PAGE = 2048
 
@@ -888,13 +888,13 @@ jobs:
           banners = re.findall(rb"Linux version ([^\x00\n]+)", raw_kernel)
           print("Linux version strings (first 5):", [b[:96] for b in banners[:5]])
           banner = next(
-              (b for b in banners if b.startswith(b"5.15.180-33003255-abR880XXS2JZE1")),
+              (b for b in banners if b.startswith(EXPECTED_VERSION + b" ")),
               None,
           )
           if banner is None:
               raise SystemExit("No matching Linux 5.15.180-33003255-abR880XXS2JZE1 banner found in boot kernel")
           print("Final boot kernel banner:", banner.decode("utf-8", "replace"))
-          if not (banner + b" ").startswith(EXPECTED_BANNER):
+          if not banner.startswith(EXPECTED_VERSION + b" "):
               raise SystemExit(f"Wrong kernel version in boot.img: {banner!r}")
 
           dist_image = Path("dist/Image-ReSukiSU-R880").read_bytes()
