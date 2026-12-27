@@ -728,6 +728,20 @@ jobs:
               args += ["--output", output]
 
           subprocess.run([sys.executable, mkbootimg, *args], check=True)
+
+          # Stock Samsung boot images carry a SEANDROIDENFORCE block after the
+          # DTB, before the AVB footer. mkbootimg.py does not emit it.
+          out_path = Path(output)
+          img = out_path.read_bytes()
+          page = 2048
+          if "--pagesize" in args:
+              page = int(args[args.index("--pagesize") + 1], 0)
+          if len(img) % page:
+              raise SystemExit(f"Repacked boot image is not page aligned: {len(img)}")
+          marker = b"SEANDROIDENFORCE"
+          img += marker + b"\x00" * (page - len(marker))
+          out_path.write_bytes(img)
+          print("Appended SEANDROIDENFORCE block; new size:", len(img))
           PY
 
           echo "===== Repacked boot info ====="
@@ -921,6 +935,11 @@ jobs:
 
           if len(final_boot) != BOOT_PART_SIZE:
               raise SystemExit(f"Final boot.img size {len(final_boot)} != {BOOT_PART_SIZE}")
+
+          se_off = final_boot.find(b"SEANDROIDENFORCE")
+          avb0_off = final_boot.find(b"AVB0")
+          if se_off < 0 or avb0_off < 0 or avb0_off - se_off != PAGE:
+              raise SystemExit(f"SEANDROIDENFORCE block missing or misplaced: se={se_off} avb0={avb0_off}")
 
           cfg = Path("dist/resukisu.config").read_text(errors="ignore")
           for sym in (
