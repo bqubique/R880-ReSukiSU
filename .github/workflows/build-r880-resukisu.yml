@@ -94,8 +94,9 @@ jobs:
           # Make the tree writable before ReSukiSU/manual patches edit files.
           chmod -R u+rwX work/kernel
 
-          echo "===== CHECK DEFCONFIG ====="
-          find work/kernel/arch/arm64/configs -type f | grep -i "freshbs"
+          echo "===== CHECK SOURCE VERSION / DEFCONFIG ====="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' work/kernel/Makefile
+          ls work/kernel/arch/arm64/configs
 
           echo "===== SOURCE TOP LEVEL ====="
           ls -la work/kernel | head -50
