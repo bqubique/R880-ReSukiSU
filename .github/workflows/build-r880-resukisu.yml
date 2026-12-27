@@ -883,10 +883,16 @@ jobs:
           if kernel_data[:2] != b"\x1f\x8b":
               raise SystemExit("Kernel in boot.img is not gzip-compressed")
           raw_kernel = gzip.decompress(kernel_data)
-          m = re.search(rb"Linux version ([^\x00\n]+)", raw_kernel)
-          if not m:
-              raise SystemExit("No Linux version banner found in boot kernel")
-          banner = m.group(1)
+          # The binary also contains printf format strings like "Linux version %s (%s)",
+          # so search all matches and pick the concrete version banner.
+          banners = re.findall(rb"Linux version ([^\x00\n]+)", raw_kernel)
+          print("Linux version strings (first 5):", [b[:96] for b in banners[:5]])
+          banner = next(
+              (b for b in banners if b.startswith(b"5.15.180-33003255-abR880XXS2JZE1")),
+              None,
+          )
+          if banner is None:
+              raise SystemExit("No matching Linux 5.15.180-33003255-abR880XXS2JZE1 banner found in boot kernel")
           print("Final boot kernel banner:", banner.decode("utf-8", "replace"))
           if not (banner + b" ").startswith(EXPECTED_BANNER):
               raise SystemExit(f"Wrong kernel version in boot.img: {banner!r}")
