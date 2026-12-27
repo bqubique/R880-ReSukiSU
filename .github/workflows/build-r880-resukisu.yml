@@ -522,6 +522,8 @@ jobs:
           for sym in MODULE_SIG_PROTECT UH RKP KDP SECURITY_DEFEX SVSMC SAMSUNG_PRODUCT_SHIP; do
             ./scripts/config --file out_resukisu/.config -d "${sym}" || true
           done
+          # Do not let compiler-version warning differences stop the build.
+          ./scripts/config --file out_resukisu/.config -d WERROR
 
           # ReSukiSU documented build options.
           for sym in KSU KERNELSU RESUKISU KSU_MANUAL_HOOK \
@@ -575,6 +577,12 @@ jobs:
             printf '%s' "${KREL}" | od -An -tx1
             exit 1
           fi
+
+          # ifxdhd's Makefile passes -I$(src)/include without $(srctree), which
+          # breaks in an O= build (src is relative to srctree, not objtree).
+          sed -i 's|-I$(src)/include/ -I$(src)/|-I$(srctree)/$(src)/include/ -I$(srctree)/$(src)/|' \
+            drivers/net/wireless/infineon/ifxdhd/Makefile
+          grep -n 'EXTRA_CFLAGS += -I' drivers/net/wireless/infineon/ifxdhd/Makefile
 
           make O=out_resukisu -j"$(nproc)"
 
