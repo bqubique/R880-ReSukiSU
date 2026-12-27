@@ -471,9 +471,13 @@ jobs:
           export PATH="/usr/lib/llvm-14/bin:$PATH"
 
           # Verify we are building the same Linux version as the stock JZE1 kernel.
-          SRC_KVER="$(make -s kernelversion)"
-          echo "Source kernelversion: ${SRC_KVER}"
-          test "${SRC_KVER}" = "5.15.180"
+          SRC_KVER="$(make -s kernelversion | tr -d '[:space:]')"
+          echo "Source kernelversion: [${SRC_KVER}]"
+          if [ "${SRC_KVER}" != "5.15.180" ]; then
+            echo "ERROR: source kernelversion mismatch"
+            printf '%s' "${SRC_KVER}" | od -An -tx1
+            exit 1
+          fi
 
           # Build from the exact config embedded in the stock R880XXS2JZE1 boot.img.
           # The in-tree s5e5515-freshus_defconfig targets the non-Classic "fresh"
@@ -562,9 +566,13 @@ jobs:
           grep -q '^CONFIG_KSU=y$' out_resukisu/.config
           grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out_resukisu/.config
 
-          KREL="$(make -s O=out_resukisu kernelrelease)"
-          echo "Configured kernelrelease: ${KREL}"
-          test "${KREL}" = "5.15.180-33003255-abR880XXS2JZE1"
+          KREL="$(make -s O=out_resukisu kernelrelease | tr -d '[:space:]')"
+          echo "Configured kernelrelease: [${KREL}]"
+          if [ "${KREL}" != "5.15.180-33003255-abR880XXS2JZE1" ]; then
+            echo "ERROR: configured kernelrelease mismatch"
+            printf '%s' "${KREL}" | od -An -tx1
+            exit 1
+          fi
 
           make O=out_resukisu -j"$(nproc)"
 
