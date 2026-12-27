@@ -14,7 +14,7 @@ on:
       firmware_release_tag:
         description: "Release tag containing boot.img, vbmeta.img (R880 has no init_boot)"
         required: true
-        default: "firmware-r880-jzc2"
+        default: "firmware-r880-jze1"
 
 permissions:
   contents: write
@@ -46,7 +46,7 @@ jobs:
           test -f source/Kernel.tar.gz
           test -f source/R865FXXS2JZE1_kernel.tar.gz
 
-      - name: Download stock R880XXU2JZC2 firmware images
+      - name: Download stock R880XXS2JZE1 firmware images
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -543,7 +543,7 @@ jobs:
 
           printf "" > .scmversion
 
-          ./scripts/config --file out_resukisu/.config --set-str LOCALVERSION "-33003255-abR880XXU2JZC2" || true
+          ./scripts/config --file out_resukisu/.config --set-str LOCALVERSION "-33003255-abR880XXS2JZE1" || true
           ./scripts/config --file out_resukisu/.config -d LOCALVERSION_AUTO || true
 
           # Disable Samsung/custom-kernel blockers if present.
@@ -654,6 +654,11 @@ jobs:
           normalize_img boot
           normalize_img vbmeta
 
+          if ! grep -aq "abR880XXS2JZE1" work/firmware/boot.img; then
+            echo "ERROR: work/firmware/boot.img is not stock R880XXS2JZE1 (kernel version tag missing)" >&2
+            exit 1
+          fi
+
           echo "===== NORMALIZED FIRMWARE IMAGES ====="
           ls -lh work/firmware
 
@@ -745,7 +750,7 @@ jobs:
 
           cp work/firmware/boot_resukisu_noavb.img work/firmware/boot.img
 
-          # Verified from stock R880XXU2JZC2 boot.img via avbtool info_image:
+          # Verified from stock R880XXU2JZE1 boot.img via avbtool info_image:
           BOOT_PART_SIZE=37748736
           STOCK_RB=0
 
@@ -805,9 +810,9 @@ jobs:
           SM-R880 Galaxy Watch4 Classic ReSukiSU Complete AP
 
           Target firmware:
-          - R880XXU2JZC2
+          - R880XXS2JZE1
           - Android 16
-          - Security patch 2026-02-05
+          - Security patch 2026-05-05
           - Rollback index 2
 
           Package contents:
@@ -824,7 +829,7 @@ jobs:
           - locally signed AVB footers and vbmeta flags 3
 
           Flash only after bootloader unlock.
-          This AP tar is for SM-R880 R880XXU2JZC2 only.
+          This AP tar is for SM-R880 R880XXS2JZE1 only.
           EOF
 
           echo "===== DIST FILES ====="
