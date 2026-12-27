@@ -483,9 +483,9 @@ jobs:
           # The in-tree s5e5515-freshus_defconfig targets the non-Classic "fresh"
           # sensor hub; stock R880 Classic (wisebs) uses CONFIG_SENSORS_SSP_WISE=y.
           mkdir -p out_resukisu /tmp/r880_stock
-          BOOT_SRC="firmware/boot.img"
-          if [ ! -f "${BOOT_SRC}" ] && [ -f "firmware/boot.img.lz4" ]; then
-            lz4 -d -c firmware/boot.img.lz4 > /tmp/r880_stock/boot.img
+          BOOT_SRC="${GITHUB_WORKSPACE}/firmware/boot.img"
+          if [ ! -f "${BOOT_SRC}" ] && [ -f "${GITHUB_WORKSPACE}/firmware/boot.img.lz4" ]; then
+            lz4 -d -c "${GITHUB_WORKSPACE}/firmware/boot.img.lz4" > /tmp/r880_stock/boot.img
             BOOT_SRC=/tmp/r880_stock/boot.img
           fi
           test -f "${BOOT_SRC}"
