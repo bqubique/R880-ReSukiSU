@@ -515,9 +515,12 @@ jobs:
 
           # Stock config embeds Samsung's absolute build-host whitelist path.
           ./scripts/config --file out_resukisu/.config --set-str UNUSED_KSYMS_WHITELIST "gki/abi_symbollist.raw"
-          # MODULE_SIG_PROTECT rejects the unsigned stock ramdisk modules when
-          # they touch protected GKI symbols; it does not affect module_layout CRC.
-          ./scripts/config --file out_resukisu/.config -d MODULE_SIG_PROTECT || true
+          # ReSukiSU refuses to compile with UH/RKP/KDP; the same blocker set is
+          # used by the working R960 5.15 workflow. None of these options affect
+          # struct module layout / module_layout CRC.
+          for sym in MODULE_SIG_PROTECT UH RKP KDP SECURITY_DEFEX SVSMC SAMSUNG_PRODUCT_SHIP; do
+            ./scripts/config --file out_resukisu/.config -d "${sym}" || true
+          done
           # Do not let compiler-version warning differences stop the build.
           ./scripts/config --file out_resukisu/.config -d WERROR || true
 
@@ -548,7 +551,15 @@ jobs:
             CONFIG_MODULE_SIG \
             CONFIG_KALLSYMS_ALL \
             CONFIG_LOCALVERSION_AUTO \
-            CONFIG_MODULE_SCMVERSION \
+            CONFIG_MODULE_SCMVERSION
+          do
+            if ! grep -q "^${sym}=y$" out_resukisu/.config; then
+              echo "ERROR: $sym is not enabled (stock ABI/CRC would change)"
+              BAD=1
+            fi
+          done
+          for sym in \
+            CONFIG_MODULE_SIG_PROTECT \
             CONFIG_UH \
             CONFIG_RKP \
             CONFIG_KDP \
@@ -556,17 +567,13 @@ jobs:
             CONFIG_SVSMC \
             CONFIG_SAMSUNG_PRODUCT_SHIP
           do
-            if ! grep -q "^${sym}=y$" out_resukisu/.config; then
-              echo "ERROR: $sym is not enabled (stock ABI/CRC would change)"
+            if grep -q "^${sym}=y$" out_resukisu/.config; then
+              echo "ERROR: $sym is still enabled"
               BAD=1
             fi
           done
           grep -q '^CONFIG_LOCALVERSION=""$' out_resukisu/.config || { echo "ERROR: LOCALVERSION is not empty"; BAD=1; }
           grep -q '^CONFIG_UNUSED_KSYMS_WHITELIST="gki/abi_symbollist.raw"$' out_resukisu/.config || { echo "ERROR: whitelist path not fixed"; BAD=1; }
-          if grep -q '^CONFIG_MODULE_SIG_PROTECT=y$' out_resukisu/.config; then
-            echo "ERROR: CONFIG_MODULE_SIG_PROTECT still enabled"
-            BAD=1
-          fi
           if [ "$BAD" = "1" ]; then
             echo "Stock ABI config check failed. Stop build."
             exit 1
@@ -956,18 +963,21 @@ jobs:
               'CONFIG_MODULE_SIG=y',
               'CONFIG_MODULE_SCMVERSION=y',
               'CONFIG_KALLSYMS_ALL=y',
-              'CONFIG_UH=y',
-              'CONFIG_RKP=y',
-              'CONFIG_KDP=y',
-              'CONFIG_SECURITY_DEFEX=y',
-              'CONFIG_SVSMC=y',
-              'CONFIG_SAMSUNG_PRODUCT_SHIP=y',
               'CONFIG_UNUSED_KSYMS_WHITELIST="gki/abi_symbollist.raw"',
           ):
               if sym not in cfg:
                   raise SystemExit(f"Missing config line: {sym}")
-          if re.search(r"^CONFIG_MODULE_SIG_PROTECT=y$", cfg, re.M):
-              raise SystemExit("CONFIG_MODULE_SIG_PROTECT is still enabled")
+          for sym in (
+              "CONFIG_MODULE_SIG_PROTECT",
+              "CONFIG_UH",
+              "CONFIG_RKP",
+              "CONFIG_KDP",
+              "CONFIG_SECURITY_DEFEX",
+              "CONFIG_SVSMC",
+              "CONFIG_SAMSUNG_PRODUCT_SHIP",
+          ):
+              if re.search(rf"^{sym}=y$", cfg, re.M):
+                  raise SystemExit(f"Samsung blocker still enabled in config: {sym}")
 
           # Verify AP tar members are valid LZ4 frames compatible with brokkr
           # (content-size present, max block size <= 1 MiB), and decode to the exact images.
