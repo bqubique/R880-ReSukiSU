@@ -852,6 +852,15 @@ jobs:
           echo "===== DIST FILES ====="
           ls -lh dist
 
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r880-resukisu-build-${{ github.run_number }}
+          path: dist
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Verify built kernel, final boot.img, cmdline, ramdisk and AP tar
         run: |
           set -e
@@ -943,10 +952,16 @@ jobs:
           if len(final_boot) != BOOT_PART_SIZE:
               raise SystemExit(f"Final boot.img size {len(final_boot)} != {BOOT_PART_SIZE}")
 
+          dtb_size = struct.unpack_from("<I", final_boot, 1648)[0]
+          dtb_off = ramdisk_off + align(fb["ramdisk_size"])
+          dtb_end = dtb_off + align(dtb_size)
           se_off = final_boot.find(b"SEANDROIDENFORCE")
           avb0_off = final_boot.find(b"AVB0")
-          if se_off < 0 or avb0_off < 0 or avb0_off - se_off != PAGE:
-              raise SystemExit(f"SEANDROIDENFORCE block missing or misplaced: se={se_off} avb0={avb0_off}")
+          if se_off != dtb_end:
+              raise SystemExit(f"SEANDROIDENFORCE block not right after DTB: se={se_off} dtb_end={dtb_end}")
+          if avb0_off < se_off + PAGE or (avb0_off - se_off) % PAGE != 0 or avb0_off - se_off > 2 * PAGE:
+              raise SystemExit(f"SEANDROIDENFORCE/AVB placement invalid: se={se_off} avb0={avb0_off}")
+          print(f"SEANDROIDENFORCE at {se_off}, AVB0 at {avb0_off} (delta {avb0_off - se_off})")
 
           cfg = Path("dist/resukisu.config").read_text(errors="ignore")
           for sym in (
