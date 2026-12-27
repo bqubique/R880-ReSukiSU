@@ -266,7 +266,7 @@ jobs:
 
           re_patch(
               "fs/exec.c",
-              r'(\nint do_execve\(struct filename \*filename,)',
+              r'(static int do_execve\(struct filename \*filename,)',
               r'#ifdef CONFIG_KSU_MANUAL_HOOK\n/* ReSukiSU manual hook: execveat extern */\n__attribute__((hot))\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n                               void *argv, void *envp, int *flags);\n#endif\n\n\1',
               "ReSukiSU manual hook: execveat extern",
               required=True,
@@ -306,9 +306,9 @@ jobs:
 
           insert_before_literal(
               "fs/open.c",
-              "long do_faccessat(int dfd, const char __user *filename, int mode)",
+              "static long do_faccessat(int dfd, const char __user *filename, int mode, int flags)",
               '''#ifdef CONFIG_KSU_MANUAL_HOOK
-          /* ReSukiSU manual hook: faccessat extern (4.19 no flags param) */
+          /* ReSukiSU manual hook: faccessat extern */
           __attribute__((hot))
           extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
                                           int *mode, int *flags);
@@ -321,8 +321,8 @@ jobs:
 
           re_patch(
               "fs/open.c",
-              r'(unsigned int lookup_flags = LOOKUP_FOLLOW;\n\n)(\s*if \(mode & ~S_IRWXO\))',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: do_faccessat (4.19: fabricate flags) */\n\tint ksu_flags = 0;\n\tksu_handle_faccessat(&dfd, &filename, &mode, &ksu_flags);\n#endif\n\2',
+              r'(\n\s*const struct cred \*old_cred = NULL;\n\n)(\s*if \(mode & ~S_IRWXO\))',
+              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: do_faccessat */\n\tksu_handle_faccessat(&dfd, &filename, &mode, &flags);\n#endif\n\2',
               "ReSukiSU manual hook: do_faccessat",
               required=True,
           )
@@ -461,126 +461,75 @@ jobs:
           export PLATFORM_VERSION=16
           export TARGET_SOC=s5e5515
           export ARCH=arm64
-          # 4.19 Samsung kernel Makefile hardcodes ../toolchain/clang/host/linux-x86/clang-r383902/bin/clang.
-          # That relative path may be resolved from either the source root or O= build dir.
-          # Populate symlinks at both candidate locations.
-          setup_toolchain_at() {
-            local base="$1"
-            mkdir -p "$base/toolchain/clang/host/linux-x86/clang-r383902/bin"
-            ln -sf /usr/lib/llvm-14/bin/clang    "$base/toolchain/clang/host/linux-x86/clang-r383902/bin/clang"
-            ln -sf /usr/lib/llvm-14/bin/clang-14 "$base/toolchain/clang/host/linux-x86/clang-r383902/bin/clang-14"
-            for t in ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-strip llvm-as; do
-              ln -sf /usr/lib/llvm-14/bin/$t "$base/toolchain/clang/host/linux-x86/clang-r383902/bin/$t"
-            done
-          }
-          setup_gcc_at() {
-            local base="$1"
-            mkdir -p "$base/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin"
-            for t in gcc g++ ld ar nm objcopy objdump readelf strip as ranlib addr2line strings size gcov ld.bfd ld.gold; do
-              src="/usr/bin/aarch64-linux-gnu-$t"
-              [ -x "$src" ] && ln -sf "$src" "$base/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-$t"
-            done
-            mkdir -p "$base/toolchain/gcc/linux-x86/arm/arm-linux-androideabi-4.9/bin"
-            for t in gcc g++ ld ar nm objcopy objdump readelf strip as ranlib addr2line strings size; do
-              src="/usr/bin/arm-linux-gnueabi-$t"
-              [ -x "$src" ] && ln -sf "$src" "$base/toolchain/gcc/linux-x86/arm/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-$t"
-            done
-          }
-          setup_toolchain_at ..                            # work/kernel/../toolchain
-          setup_toolchain_at .                             # work/kernel/toolchain (in-source)
-          mkdir -p out_resukisu && setup_toolchain_at out_resukisu   # work/kernel/out_resukisu/toolchain
-          setup_gcc_at ..
-          setup_gcc_at .
-          setup_gcc_at out_resukisu
-          ls -la ../toolchain/clang/host/linux-x86/clang-r383902/bin/clang toolchain/clang/host/linux-x86/clang-r383902/bin/clang
-
+          export LLVM=1
+          export LLVM_IAS=1
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
-
-          # Blanket -Werror in Makefile overrides KCFLAGS. Append -Wno-error flags at end of Makefile.
-          {
-            echo ""
-            echo "# Injected by R880 workflow: blanket -Wno-error (clang-14 vs Samsung 4.19 is too noisy)"
-            echo "KBUILD_CFLAGS += -Wno-error -Wno-unknown-warning-option"
-            echo "KBUILD_CFLAGS += -Wno-error=implicit-function-declaration"
-          } >> Makefile
-          tail -6 Makefile
-
-          # Strip local -Werror from subdir Makefiles (Samsung drivers/net/wireless/* add their own)
-          echo "===== Stripping local -Werror from subdir Kbuilds/Makefiles ====="
-          grep -rlE "\-Werror" --include=Makefile --include=Kbuild . 2>/dev/null | while read f; do
-            sed -i -E 's/-Werror([=[:alnum:]_-]*)/-Wno-error\1/g' "$f"
-          done
-          echo "Sample post-strip check on wireless driver:"
-          grep -n "Werror" drivers/net/wireless/broadcom/bcmdhd_101_16/Makefile 2>/dev/null | head -5 || true
-
-          # Samsung sources sometimes reference soc/samsung/exynos/*.h though headers live in soc/samsung/*.h.
-          # Symlink the exynos subdir back to samsung so those includes resolve.
-          if [ -d include/soc/samsung ] && [ ! -e include/soc/samsung/exynos ]; then
-            ln -s . include/soc/samsung/exynos
-            echo "Symlinked include/soc/samsung/exynos -> ."
-          fi
           export KBUILD_BUILD_USER=dpi
           export KBUILD_BUILD_HOST=VPHORC629
           export PATH="/usr/lib/llvm-14/bin:$PATH"
 
-          # 4.19 dtc host build fails with modern binutils (-fno-common default).
-          # Belt-and-suspenders: env vars + hard patch dtc-lexer.l to declare yylloc extern.
-          export KBUILD_HOSTCFLAGS="-fcommon"
-          export HOSTCFLAGS="-fcommon"
-          export KCFLAGS="-fcommon"
+          # Verify we are building the same Linux version as the stock JZE1 kernel.
+          SRC_KVER="$(make -s kernelversion)"
+          echo "Source kernelversion: ${SRC_KVER}"
+          test "${SRC_KVER}" = "5.15.180"
 
-          if grep -q "^YYLTYPE yylloc;" scripts/dtc/dtc-lexer.l 2>/dev/null; then
-            sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/' scripts/dtc/dtc-lexer.l
-            echo "Patched dtc-lexer.l (yylloc -> extern)"
+          # Build from the exact config embedded in the stock R880XXS2JZE1 boot.img.
+          # The in-tree s5e5515-freshus_defconfig targets the non-Classic "fresh"
+          # sensor hub; stock R880 Classic (wisebs) uses CONFIG_SENSORS_SSP_WISE=y.
+          mkdir -p out_resukisu /tmp/r880_stock
+          BOOT_SRC="firmware/boot.img"
+          if [ ! -f "${BOOT_SRC}" ] && [ -f "firmware/boot.img.lz4" ]; then
+            lz4 -d -c firmware/boot.img.lz4 > /tmp/r880_stock/boot.img
+            BOOT_SRC=/tmp/r880_stock/boot.img
           fi
-          if grep -q "^YYLTYPE yylloc;" scripts/dtc/dtc-lexer.lex.c_shipped 2>/dev/null; then
-            sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/' scripts/dtc/dtc-lexer.lex.c_shipped
-            echo "Patched dtc-lexer.lex.c_shipped (yylloc -> extern)"
-          fi
+          test -f "${BOOT_SRC}"
+          python3 - "${BOOT_SRC}" /tmp/r880_stock/kernel.gz <<'PY'
+          import struct
+          import sys
+          from pathlib import Path
 
-          make O=out_resukisu exynos5515-freshbs_defconfig HOSTCFLAGS="-fcommon"
+          boot = Path(sys.argv[1]).read_bytes()
+          if boot[:8] != b"ANDROID!":
+              raise SystemExit("stock boot.img has bad magic")
+          kernel_size = struct.unpack_from("<I", boot, 8)[0]
+          page_size = struct.unpack_from("<I", boot, 36)[0]
+          kernel = boot[page_size:page_size + kernel_size]
+          if kernel[:2] != b"\x1f\x8b":
+              raise SystemExit("stock kernel is not gzip-compressed")
+          Path(sys.argv[2]).write_bytes(kernel)
+          PY
+          LC_ALL=C bash scripts/extract-ikconfig /tmp/r880_stock/kernel.gz > out_resukisu/.config
+          test -s out_resukisu/.config
+          grep -q '^CONFIG_SENSORS_SSP_WISE=y$' out_resukisu/.config
+          grep -q '^CONFIG_SAMSUNG_PRODUCT_SHIP=y$' out_resukisu/.config
 
           printf "" > .scmversion
 
-          ./scripts/config --file out_resukisu/.config --set-str LOCALVERSION "-33003255-abR880XXS2JZE1" || true
-          ./scripts/config --file out_resukisu/.config -d LOCALVERSION_AUTO || true
+          ./scripts/config --file out_resukisu/.config --set-str LOCALVERSION "-33003255-abR880XXS2JZE1"
+          ./scripts/config --file out_resukisu/.config -d LOCALVERSION_AUTO
+          ./scripts/config --file out_resukisu/.config -e COMPAT
+          ./scripts/config --file out_resukisu/.config -e COMPAT_VDSO
 
-          # Disable Samsung/custom-kernel blockers if present.
-          ./scripts/config --file out_resukisu/.config -d MODULE_SIG_PROTECT || true
-          ./scripts/config --file out_resukisu/.config -d UH || true
-          ./scripts/config --file out_resukisu/.config -d RKP || true
-          ./scripts/config --file out_resukisu/.config -d KDP || true
-          ./scripts/config --file out_resukisu/.config -d SECURITY_DEFEX || true
-          ./scripts/config --file out_resukisu/.config -d SVSMC || true
-          ./scripts/config --file out_resukisu/.config -d SAMSUNG_PRODUCT_SHIP || true
+          # Disable Samsung/custom-kernel blockers if present (same set as working R960 5.15 workflow).
+          for sym in MODULE_SIG_PROTECT UH RKP KDP SECURITY_DEFEX SVSMC SAMSUNG_PRODUCT_SHIP; do
+            ./scripts/config --file out_resukisu/.config -d "${sym}" || true
+          done
 
           # ReSukiSU documented build options.
-          ./scripts/config --file out_resukisu/.config -e KSU || true
-          ./scripts/config --file out_resukisu/.config -e KERNELSU || true
-          ./scripts/config --file out_resukisu/.config -e RESUKISU || true
-          ./scripts/config --file out_resukisu/.config -e KSU_MANUAL_HOOK || true
+          for sym in KSU KERNELSU RESUKISU KSU_MANUAL_HOOK \
+                     KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
+                     KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+                     KSU_MANUAL_HOOK_AUTO_INITRC_HOOK; do
+            ./scripts/config --file out_resukisu/.config -e "${sym}" || true
+          done
 
-          # Disable 32-bit compat VDSO only — keep COMPAT enabled (drivers depend on it)
-          ./scripts/config --file out_resukisu/.config -d COMPAT_VDSO || true
-          # Disable Samsung debug testing infra (broken include path in Samsung 4.19 source)
-          ./scripts/config --file out_resukisu/.config -d SEC_DEBUG || true
-          ./scripts/config --file out_resukisu/.config -d SEC_DEBUG_TEST || true
-          # Disable Infineon wifi driver (missing CFG80211_* macros; R880 uses Broadcom)
-          ./scripts/config --file out_resukisu/.config -d IFX43012 || true
-          # Trim kernel to fit stock boot partition (KSU adds ~500 KB; disable debug info)
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO || true
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO_REDUCED || true
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO_SPLIT || true
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO_DWARF4 || true
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO_BTF || true
-          ./scripts/config --file out_resukisu/.config -d GDB_SCRIPTS || true
+          # Keep the image compact enough for the 37,748,736-byte R880 boot partition.
+          for sym in DEBUG_INFO DEBUG_INFO_REDUCED DEBUG_INFO_SPLIT DEBUG_INFO_DWARF4 \
+                     DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT DEBUG_INFO_BTF GDB_SCRIPTS; do
+            ./scripts/config --file out_resukisu/.config -d "${sym}" || true
+          done
           ./scripts/config --file out_resukisu/.config -e KALLSYMS_ALL || true
-
-          # Optional documented manual-hook helpers. Unknown symbols are dropped by olddefconfig.
-          ./scripts/config --file out_resukisu/.config -e KSU_MANUAL_HOOK_AUTO_INPUT_HOOK || true
-          ./scripts/config --file out_resukisu/.config -e KSU_MANUAL_HOOK_AUTO_SETUID_HOOK || true
-          ./scripts/config --file out_resukisu/.config -e KSU_MANUAL_HOOK_AUTO_INITRC_HOOK || true
 
           make O=out_resukisu olddefconfig
 
@@ -609,20 +558,19 @@ jobs:
             exit 1
           fi
 
+          grep -q '^CONFIG_KSU=y$' out_resukisu/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out_resukisu/.config
+
+          KREL="$(make -s O=out_resukisu kernelrelease)"
+          echo "Configured kernelrelease: ${KREL}"
+          test "${KREL}" = "5.15.180-33003255-abR880XXS2JZE1"
+
           make O=out_resukisu -j"$(nproc)"
 
+          test -f out_resukisu/arch/arm64/boot/Image
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          # Prefer compressed kernel to fit into stock partition size (stock is gzipped)
-          if [ -f out_resukisu/arch/arm64/boot/Image.gz ]; then
-            cp out_resukisu/arch/arm64/boot/Image.gz "$GITHUB_WORKSPACE/dist/Image-ReSukiSU-R880"
-            echo "Using Image.gz"
-          elif [ -f out_resukisu/arch/arm64/boot/Image.lz4 ]; then
-            cp out_resukisu/arch/arm64/boot/Image.lz4 "$GITHUB_WORKSPACE/dist/Image-ReSukiSU-R880"
-            echo "Using Image.lz4"
-          else
-            gzip -9 -k -c out_resukisu/arch/arm64/boot/Image > "$GITHUB_WORKSPACE/dist/Image-ReSukiSU-R880"
-            echo "Manually gzipped Image"
-          fi
+          # Stock R880 kernel is gzip-compressed inside boot.img; match that exactly.
+          gzip -9 -n -c out_resukisu/arch/arm64/boot/Image > "$GITHUB_WORKSPACE/dist/Image-ReSukiSU-R880"
           cp out_resukisu/.config "$GITHUB_WORKSPACE/dist/resukisu.config"
 
           echo "===== BUILT KERNEL IMAGE ====="
@@ -732,10 +680,31 @@ jobs:
           # Swap kernel with our ReSukiSU Image
           cp dist/Image-ReSukiSU-R880 work/boot_unpack/kernel
 
-          # Rebuild
-          ARGS=$(cat work/boot_unpack/mkbootimg_args.txt)
-          # Rewrite --kernel path to our replaced file (unpack_bootimg emits absolute paths under out dir)
-          python3 "$MKBI" $ARGS --output work/firmware/boot_resukisu_noavb.img
+          # Rebuild. Parse the args file with shlex so an empty --cmdline ''
+          # stays an empty string instead of becoming the literal characters ''.
+          python3 - "$MKBI" <<'PY'
+          import shlex
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          mkbootimg = sys.argv[1]
+          args_path = Path("work/boot_unpack/mkbootimg_args.txt")
+          args = shlex.split(args_path.read_text())
+          print("Parsed mkbootimg args:", args)
+
+          output = "work/firmware/boot_resukisu_noavb.img"
+          if "--kernel" in args:
+              args[args.index("--kernel") + 1] = "work/boot_unpack/kernel"
+          else:
+              args += ["--kernel", "work/boot_unpack/kernel"]
+          if "--output" in args:
+              args[args.index("--output") + 1] = output
+          else:
+              args += ["--output", output]
+
+          subprocess.run([sys.executable, mkbootimg, *args], check=True)
+          PY
 
           echo "===== Repacked boot info ====="
           ls -lh work/firmware/boot_resukisu_noavb.img
@@ -790,9 +759,11 @@ jobs:
 
           mkdir -p final_ap
 
-          # NetOdin expects .img.lz4 members inside AP tar (Samsung Odin format)
-          lz4 -9 -f work/firmware/boot.img   final_ap/boot.img.lz4
-          lz4 -9 -f work/firmware/vbmeta.img final_ap/vbmeta.img.lz4
+          # NetOdin expects .img.lz4 members inside AP tar (Samsung Odin format).
+          # Brokkr requires the LZ4 frame content-size field and max 1 MiB blocks,
+          # matching stock (magic 04 22 4d 18, FLG 6c, BD 60).
+          lz4 --content-size -B6 -9 -f work/firmware/boot.img   final_ap/boot.img.lz4
+          lz4 --content-size -B6 -9 -f work/firmware/vbmeta.img final_ap/vbmeta.img.lz4
 
           tar --format=posix -H ustar -cf dist/R880_ReSukiSU_Complete_AP.tar -C final_ap boot.img.lz4 vbmeta.img.lz4
 
@@ -834,6 +805,139 @@ jobs:
 
           echo "===== DIST FILES ====="
           ls -lh dist
+
+      - name: Verify built kernel, final boot.img, cmdline, ramdisk and AP tar
+        run: |
+          set -e
+
+          python3 - <<'PY'
+          import gzip
+          import re
+          import struct
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          EXPECTED_BANNER = b"Linux version 5.15.180-33003255-abR880XXS2JZE1 "
+          BOOT_PART_SIZE = 37748736
+          PAGE = 2048
+
+          def align(n, a=PAGE):
+              return (n + a - 1) // a * a
+
+          def parse_boot(data):
+              if data[:8] != b"ANDROID!":
+                  raise SystemExit("boot image magic is not ANDROID!")
+              kernel_size, kernel_addr, ramdisk_size, ramdisk_addr = struct.unpack_from("<4I", data, 8)
+              second_size = struct.unpack_from("<I", data, 24)[0]
+              page_size = struct.unpack_from("<I", data, 36)[0]
+              header_version = struct.unpack_from("<I", data, 40)[0]
+              cmdline = data[64:576].split(b"\x00", 1)[0]
+              extra_cmdline = data[608:1632].split(b"\x00", 1)[0]
+              return {
+                  "kernel_size": kernel_size,
+                  "ramdisk_size": ramdisk_size,
+                  "second_size": second_size,
+                  "page_size": page_size,
+                  "header_version": header_version,
+                  "cmdline": cmdline,
+                  "extra_cmdline": extra_cmdline,
+              }
+
+          final_boot = Path("work/firmware/boot.img").read_bytes()
+          stock_boot = Path("firmware/boot.img").read_bytes()
+          fb = parse_boot(final_boot)
+          sb = parse_boot(stock_boot)
+
+          print("Final boot header:", fb)
+          print("Stock boot header:", sb)
+
+          if fb["header_version"] != 2 or fb["page_size"] != PAGE:
+              raise SystemExit(f"Unexpected boot header version/page size: {fb}")
+          if fb["cmdline"] or fb["extra_cmdline"]:
+              raise SystemExit(f"Boot cmdline is not empty: {fb['cmdline']!r} / {fb['extra_cmdline']!r}")
+          if fb["second_size"] != 0:
+              raise SystemExit(f"Unexpected second_size: {fb['second_size']}")
+
+          kernel_off = fb["page_size"]
+          kernel_data = final_boot[kernel_off:kernel_off + fb["kernel_size"]]
+          if kernel_data[:2] != b"\x1f\x8b":
+              raise SystemExit("Kernel in boot.img is not gzip-compressed")
+          raw_kernel = gzip.decompress(kernel_data)
+          m = re.search(rb"Linux version ([^\x00\n]+)", raw_kernel)
+          if not m:
+              raise SystemExit("No Linux version banner found in boot kernel")
+          banner = m.group(1)
+          print("Final boot kernel banner:", banner.decode("utf-8", "replace"))
+          if not (banner + b" ").startswith(EXPECTED_BANNER):
+              raise SystemExit(f"Wrong kernel version in boot.img: {banner!r}")
+
+          dist_image = Path("dist/Image-ReSukiSU-R880").read_bytes()
+          if kernel_data != dist_image:
+              raise SystemExit("Kernel bytes inside boot.img differ from dist/Image-ReSukiSU-R880")
+
+          ramdisk_off = kernel_off + align(fb["kernel_size"])
+          ramdisk_data = final_boot[ramdisk_off:ramdisk_off + fb["ramdisk_size"]]
+          stock_ramdisk_off = sb["page_size"] + align(sb["kernel_size"])
+          stock_ramdisk = stock_boot[stock_ramdisk_off:stock_ramdisk_off + sb["ramdisk_size"]]
+          if ramdisk_data != stock_ramdisk:
+              raise SystemExit("Boot ramdisk differs from stock JZE1 ramdisk")
+
+          if len(final_boot) != BOOT_PART_SIZE:
+              raise SystemExit(f"Final boot.img size {len(final_boot)} != {BOOT_PART_SIZE}")
+
+          cfg = Path("dist/resukisu.config").read_text(errors="ignore")
+          for sym in (
+              'CONFIG_KSU=y',
+              'CONFIG_KSU_MANUAL_HOOK=y',
+              'CONFIG_LOCALVERSION="-33003255-abR880XXS2JZE1"',
+          ):
+              if sym not in cfg:
+                  raise SystemExit(f"Missing config line: {sym}")
+          for sym in (
+              "CONFIG_MODULE_SIG_PROTECT",
+              "CONFIG_UH",
+              "CONFIG_RKP",
+              "CONFIG_KDP",
+              "CONFIG_SECURITY_DEFEX",
+              "CONFIG_SVSMC",
+              "CONFIG_SAMSUNG_PRODUCT_SHIP",
+          ):
+              if re.search(rf"^{sym}=y$", cfg, re.M):
+                  raise SystemExit(f"Samsung blocker still enabled in config: {sym}")
+
+          # Verify AP tar members are valid LZ4 frames compatible with brokkr
+          # (content-size present, max block size <= 1 MiB), and decode to the exact images.
+          for member, src in (
+              ("final_ap/boot.img.lz4", "work/firmware/boot.img"),
+              ("final_ap/vbmeta.img.lz4", "work/firmware/vbmeta.img"),
+          ):
+              blob = Path(member).read_bytes()
+              if blob[:4] != b"\x04\x22\x4d\x18":
+                  raise SystemExit(f"{member}: bad LZ4 frame magic")
+              flg, bd = blob[4], blob[5]
+              block_max_code = (bd >> 4) & 0x7
+              print(f"{member}: FLG=0x{flg:02x} BD=0x{bd:02x} block_max_code={block_max_code}")
+              if not (flg & 0x08):
+                  raise SystemExit(f"{member}: LZ4 content size flag missing")
+              if block_max_code > 6:
+                  raise SystemExit(f"{member}: LZ4 block size exceeds 1 MiB")
+              decoded = subprocess.run(
+                  ["lz4", "-dc", member], check=True, stdout=subprocess.PIPE
+              ).stdout
+              if decoded != Path(src).read_bytes():
+                  raise SystemExit(f"{member}: LZ4 payload does not match {src}")
+
+          members = subprocess.run(
+              ["tar", "-tf", "dist/R880_ReSukiSU_Complete_AP.tar"],
+              check=True, capture_output=True, text=True,
+          ).stdout.splitlines()
+          print("AP tar members:", members)
+          if sorted(members) != ["boot.img.lz4", "vbmeta.img.lz4"]:
+              raise SystemExit(f"Unexpected AP tar members: {members}")
+
+          print("ALL FINAL VERIFICATION CHECKS PASSED")
+          PY
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
