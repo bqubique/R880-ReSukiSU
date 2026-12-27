@@ -509,21 +509,17 @@ jobs:
           grep -q '^CONFIG_SENSORS_SSP_WISE=y$' out_resukisu/.config
           grep -q '^CONFIG_SAMSUNG_PRODUCT_SHIP=y$' out_resukisu/.config
 
-          printf "" > .scmversion
+          # Keep stock LOCALVERSION="" + LOCALVERSION_AUTO=y and supply the
+          # Samsung suffix through .scmversion, exactly like the stock build.
+          printf '%s' '-33003255-abR880XXS2JZE1' > .scmversion
 
-          ./scripts/config --file out_resukisu/.config --set-str LOCALVERSION "-33003255-abR880XXS2JZE1"
-          ./scripts/config --file out_resukisu/.config -d LOCALVERSION_AUTO
-          ./scripts/config --file out_resukisu/.config -e COMPAT
-          ./scripts/config --file out_resukisu/.config -e COMPAT_VDSO
           # Stock config embeds Samsung's absolute build-host whitelist path.
           ./scripts/config --file out_resukisu/.config --set-str UNUSED_KSYMS_WHITELIST "gki/abi_symbollist.raw"
-
-          # Disable Samsung/custom-kernel blockers if present (same set as working R960 5.15 workflow).
-          for sym in MODULE_SIG_PROTECT UH RKP KDP SECURITY_DEFEX SVSMC SAMSUNG_PRODUCT_SHIP; do
-            ./scripts/config --file out_resukisu/.config -d "${sym}" || true
-          done
+          # MODULE_SIG_PROTECT rejects the unsigned stock ramdisk modules when
+          # they touch protected GKI symbols; it does not affect module_layout CRC.
+          ./scripts/config --file out_resukisu/.config -d MODULE_SIG_PROTECT || true
           # Do not let compiler-version warning differences stop the build.
-          ./scripts/config --file out_resukisu/.config -d WERROR
+          ./scripts/config --file out_resukisu/.config -d WERROR || true
 
           # ReSukiSU documented build options.
           for sym in KSU KERNELSU RESUKISU KSU_MANUAL_HOOK \
@@ -533,22 +529,26 @@ jobs:
             ./scripts/config --file out_resukisu/.config -e "${sym}" || true
           done
 
-          # Keep the image compact enough for the 37,748,736-byte R880 boot partition.
-          for sym in DEBUG_INFO DEBUG_INFO_REDUCED DEBUG_INFO_SPLIT DEBUG_INFO_DWARF4 \
-                     DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT DEBUG_INFO_BTF GDB_SCRIPTS; do
-            ./scripts/config --file out_resukisu/.config -d "${sym}" || true
-          done
-          ./scripts/config --file out_resukisu/.config -e KALLSYMS_ALL || true
-
           make O=out_resukisu olddefconfig
 
           echo "===== CONFIG CHECK ====="
-          grep -Ei "LOCALVERSION|KSU|KERNELSU|RESUKISU|KSU_MANUAL_HOOK|MODULE_SIG_PROTECT|CONFIG_UH|CONFIG_RKP|CONFIG_KDP|CONFIG_SECURITY_DEFEX|CONFIG_SVSMC|CONFIG_SAMSUNG_PRODUCT_SHIP" out_resukisu/.config || true
+          grep -Ei "^(CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_DEBUG_INFO|CONFIG_DEBUG_INFO_BTF|CONFIG_MODULE_S|CONFIG_MODVERSIONS|CONFIG_UH|CONFIG_RKP|CONFIG_KDP|CONFIG_SECURITY_DEFEX|CONFIG_SVSMC|CONFIG_SAMSUNG_PRODUCT_SHIP|CONFIG_KSU|CONFIG_WERROR|CONFIG_UNUSED_KSYMS)" out_resukisu/.config || true
 
-          echo "===== SAMSUNG BLOCKER STRICT CHECK ====="
+          echo "===== STOCK ABI CONFIG STRICT CHECK ====="
+          # These preserve struct module/cred/pgtable layouts so the stock
+          # ramdisk modules accept our kernel's exported symbol CRCs.
           BAD=0
           for sym in \
-            CONFIG_MODULE_SIG_PROTECT \
+            CONFIG_DEBUG_INFO \
+            CONFIG_DEBUG_INFO_BTF \
+            CONFIG_DEBUG_INFO_BTF_MODULES \
+            CONFIG_DEBUG_INFO_DWARF4 \
+            CONFIG_MODULE_UNLOAD \
+            CONFIG_MODVERSIONS \
+            CONFIG_MODULE_SIG \
+            CONFIG_KALLSYMS_ALL \
+            CONFIG_LOCALVERSION_AUTO \
+            CONFIG_MODULE_SCMVERSION \
             CONFIG_UH \
             CONFIG_RKP \
             CONFIG_KDP \
@@ -556,14 +556,19 @@ jobs:
             CONFIG_SVSMC \
             CONFIG_SAMSUNG_PRODUCT_SHIP
           do
-            if grep -q "^${sym}=y" out_resukisu/.config; then
-              echo "ERROR: $sym is still enabled"
+            if ! grep -q "^${sym}=y$" out_resukisu/.config; then
+              echo "ERROR: $sym is not enabled (stock ABI/CRC would change)"
               BAD=1
             fi
           done
-
+          grep -q '^CONFIG_LOCALVERSION=""$' out_resukisu/.config || { echo "ERROR: LOCALVERSION is not empty"; BAD=1; }
+          grep -q '^CONFIG_UNUSED_KSYMS_WHITELIST="gki/abi_symbollist.raw"$' out_resukisu/.config || { echo "ERROR: whitelist path not fixed"; BAD=1; }
+          if grep -q '^CONFIG_MODULE_SIG_PROTECT=y$' out_resukisu/.config; then
+            echo "ERROR: CONFIG_MODULE_SIG_PROTECT still enabled"
+            BAD=1
+          fi
           if [ "$BAD" = "1" ]; then
-            echo "Samsung blocker config still enabled. Stop build."
+            echo "Stock ABI config check failed. Stop build."
             exit 1
           fi
 
@@ -815,7 +820,8 @@ jobs:
           - CONFIG_KSU_MANUAL_HOOK=y
           - documented manual hooks for stat, execve/execveat, faccessat, reboot
           - best-effort optional hooks
-          - Samsung blocker configs disabled if present
+          - stock JZE1 config/ABI preserved (DEBUG_INFO_BTF_MODULES etc. kept)
+          - CONFIG_MODULE_SIG_PROTECT disabled for unsigned stock ramdisk modules
           - locally signed AVB footers and vbmeta flags 3
 
           Flash only after bootloader unlock.
@@ -897,6 +903,11 @@ jobs:
           if not banner.startswith(EXPECTED_VERSION + b" "):
               raise SystemExit(f"Wrong kernel version in boot.img: {banner!r}")
 
+          # Stock ramdisk modules expect this exact module_layout CRC (0xbf88116a).
+          # It changes whenever struct module's layout changes (e.g. BTF_MODULES).
+          if b"\x6a\x11\x88\xbf" not in raw_kernel:
+              raise SystemExit("module_layout CRC 0xbf88116a not found in built kernel (struct module layout differs from stock)")
+
           dist_image = Path("dist/Image-ReSukiSU-R880").read_bytes()
           if kernel_data != dist_image:
               raise SystemExit("Kernel bytes inside boot.img differ from dist/Image-ReSukiSU-R880")
@@ -915,21 +926,29 @@ jobs:
           for sym in (
               'CONFIG_KSU=y',
               'CONFIG_KSU_MANUAL_HOOK=y',
-              'CONFIG_LOCALVERSION="-33003255-abR880XXS2JZE1"',
+              'CONFIG_LOCALVERSION=""',
+              'CONFIG_LOCALVERSION_AUTO=y',
+              'CONFIG_DEBUG_INFO=y',
+              'CONFIG_DEBUG_INFO_BTF=y',
+              'CONFIG_DEBUG_INFO_BTF_MODULES=y',
+              'CONFIG_DEBUG_INFO_DWARF4=y',
+              'CONFIG_MODULE_UNLOAD=y',
+              'CONFIG_MODVERSIONS=y',
+              'CONFIG_MODULE_SIG=y',
+              'CONFIG_MODULE_SCMVERSION=y',
+              'CONFIG_KALLSYMS_ALL=y',
+              'CONFIG_UH=y',
+              'CONFIG_RKP=y',
+              'CONFIG_KDP=y',
+              'CONFIG_SECURITY_DEFEX=y',
+              'CONFIG_SVSMC=y',
+              'CONFIG_SAMSUNG_PRODUCT_SHIP=y',
+              'CONFIG_UNUSED_KSYMS_WHITELIST="gki/abi_symbollist.raw"',
           ):
               if sym not in cfg:
                   raise SystemExit(f"Missing config line: {sym}")
-          for sym in (
-              "CONFIG_MODULE_SIG_PROTECT",
-              "CONFIG_UH",
-              "CONFIG_RKP",
-              "CONFIG_KDP",
-              "CONFIG_SECURITY_DEFEX",
-              "CONFIG_SVSMC",
-              "CONFIG_SAMSUNG_PRODUCT_SHIP",
-          ):
-              if re.search(rf"^{sym}=y$", cfg, re.M):
-                  raise SystemExit(f"Samsung blocker still enabled in config: {sym}")
+          if re.search(r"^CONFIG_MODULE_SIG_PROTECT=y$", cfg, re.M):
+              raise SystemExit("CONFIG_MODULE_SIG_PROTECT is still enabled")
 
           # Verify AP tar members are valid LZ4 frames compatible with brokkr
           # (content-size present, max block size <= 1 MiB), and decode to the exact images.
