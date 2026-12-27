@@ -515,6 +515,8 @@ jobs:
           ./scripts/config --file out_resukisu/.config -d LOCALVERSION_AUTO
           ./scripts/config --file out_resukisu/.config -e COMPAT
           ./scripts/config --file out_resukisu/.config -e COMPAT_VDSO
+          # Stock config embeds Samsung's absolute build-host whitelist path.
+          ./scripts/config --file out_resukisu/.config --set-str UNUSED_KSYMS_WHITELIST "gki/abi_symbollist.raw"
 
           # Disable Samsung/custom-kernel blockers if present (same set as working R960 5.15 workflow).
           for sym in MODULE_SIG_PROTECT UH RKP KDP SECURITY_DEFEX SVSMC SAMSUNG_PRODUCT_SHIP; do
