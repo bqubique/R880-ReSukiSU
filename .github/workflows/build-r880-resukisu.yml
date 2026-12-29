@@ -1,41 +1,41 @@
-name: Build SM-R880 ReSukiSU AP Complete
+name: Build SM-R880 ReSukiSU Complete AP
 
 on:
   workflow_dispatch:
     inputs:
       resukisu_setup_url:
-        description: "ReSukiSU setup.sh URL"
+        description: ReSukiSU kernel setup.sh URL
         required: true
-        default: "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh"
+        default: https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh
       source_release_tag:
-        description: "Release tag containing Kernel.tar.gz and R865FXXS2JZE1_kernel.tar.gz"
+        description: Release tag containing Kernel.tar.gz and R865FXXS2JZE1_kernel.tar.gz
         required: true
-        default: "source-tarballs"
+        default: source-tarballs
       firmware_release_tag:
-        description: "Release tag containing boot.img, vbmeta.img (R880 has no init_boot)"
+        description: Release tag containing R880XXS2JZE1 boot.img and vbmeta.img
         required: true
-        default: "firmware-r880-jzc2"
+        default: firmware-r880-jze1
 
 permissions:
   contents: write
 
 jobs:
   build:
-    name: Build SM-R880 ReSukiSU AP Complete
+    name: Build SM-R880 ReSukiSU Complete AP
     runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Samsung source tarballs
+      - name: Download Samsung kernel source tarballs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           mkdir -p source
 
-          gh release download "${{ github.event.inputs.source_release_tag }}" \
+          gh release download "${{ inputs.source_release_tag }}" \
             --repo "${{ github.repository }}" \
             --dir source \
             --pattern "*.tar.gz"
@@ -46,14 +46,14 @@ jobs:
           test -f source/Kernel.tar.gz
           test -f source/R865FXXS2JZE1_kernel.tar.gz
 
-      - name: Download stock R880XXU2JZC2 firmware images
+      - name: Download stock R880XXS2JZE1 firmware images
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           mkdir -p firmware
 
-          gh release download "${{ github.event.inputs.firmware_release_tag }}" \
+          gh release download "${{ inputs.firmware_release_tag }}" \
             --repo "${{ github.repository }}" \
             --dir firmware \
             --pattern "boot.img*" \
@@ -62,7 +62,36 @@ jobs:
           echo "===== FIRMWARE FILES ====="
           ls -lh firmware
 
-      - name: Install dependencies
+      - name: Prepare stock firmware images
+        run: |
+          set -e
+          mkdir -p work/firmware
+
+          normalize_img() {
+            src="$1"
+            dst="$2"
+            if [ -f "firmware/${src}.img" ]; then
+              cp "firmware/${src}.img" "work/firmware/${dst}"
+            elif [ -f "firmware/${src}.img.lz4" ]; then
+              lz4 -d -f "firmware/${src}.img.lz4" "work/firmware/${dst}"
+            else
+              echo "ERROR: missing firmware/${src}.img or firmware/${src}.img.lz4" >&2
+              exit 1
+            fi
+          }
+
+          normalize_img boot boot_stock.img
+          normalize_img vbmeta vbmeta_stock.img
+
+          if ! grep -aq "abR880XXS2JZE1" work/firmware/boot_stock.img; then
+            echo "ERROR: boot image is not stock R880XXS2JZE1 (kernel version tag missing)" >&2
+            exit 1
+          fi
+
+          echo "===== NORMALIZED FIRMWARE IMAGES ====="
+          ls -lh work/firmware
+
+      - name: Install build dependencies
         run: |
           set -e
           sudo apt update
@@ -74,7 +103,7 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
 
-      - name: Set clang 14 path
+      - name: Select clang 14 toolchain
         run: |
           set -e
           echo "/usr/lib/llvm-14/bin" >> "$GITHUB_PATH"
@@ -84,18 +113,17 @@ jobs:
       - name: Extract Samsung kernel source
         run: |
           set -e
-
           mkdir -p work/kernel
 
           tar -xzf source/Kernel.tar.gz -C work/kernel
           tar -xzf source/R865FXXS2JZE1_kernel.tar.gz -C work/kernel --strip-components=1
 
           # Samsung source tarballs can preserve read-only modes.
-          # Make the tree writable before ReSukiSU/manual patches edit files.
           chmod -R u+rwX work/kernel
 
-          echo "===== CHECK DEFCONFIG ====="
-          find work/kernel/arch/arm64/configs -type f | grep -i "freshbs"
+          echo "===== SOURCE VERSION / DEFCONFIG ====="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' work/kernel/Makefile
+          ls work/kernel/arch/arm64/configs
 
           echo "===== SOURCE TOP LEVEL ====="
           ls -la work/kernel | head -50
@@ -103,656 +131,72 @@ jobs:
       - name: Add ReSukiSU
         run: |
           set -e
-
           cd work/kernel
 
           echo "===== ADDING ReSukiSU ====="
-          curl -LSs "${{ github.event.inputs.resukisu_setup_url }}" | bash -
-
-          # Make sure setup-added and source files are writable for manual hook patching.
+          curl -LSs "${{ inputs.resukisu_setup_url }}" | bash -
           chmod -R u+rwX .
 
           echo "===== ReSukiSU FILE CHECK ====="
           find . -maxdepth 5 \( -iname "*resukisu*" -o -iname "*kernelsu*" -o -iname "*ksu*" \) | head -150
 
-      - name: Apply ReSukiSU documented manual hooks
+      - name: Apply ReSukiSU manual hooks
+        working-directory: work/kernel
         run: |
           set -e
-
-          cd work/kernel
           chmod -R u+rwX .
+          python3 "$GITHUB_WORKSPACE/scripts/apply_resukisu_manual_hooks.py"
 
-          cat > apply_resukisu_manual_hooks.py <<'PY'
-          import re
-          import stat
-          from pathlib import Path
-
-          def read(path):
-              p = Path(path)
-              if not p.exists():
-                  return None
-              return p.read_text(errors="ignore")
-
-          def make_writable(path):
-              p = Path(path)
-              try:
-                  p.chmod(p.stat().st_mode | stat.S_IWUSR | stat.S_IRUSR)
-              except Exception as e:
-                  print(f"WARN could not chmod {path}: {e}")
-
-          def write(path, data):
-              make_writable(path)
-              Path(path).write_text(data)
-
-          def insert_before_literal(path, needle, block, tag, required=True):
-              s = read(path)
-              if s is None:
-                  msg = f"missing file: {path}"
-                  if required:
-                      raise SystemExit(msg)
-                  print("optional skip:", msg)
-                  return False
-
-              if tag in s:
-                  print(f"already patched: {path} [{tag}]")
-                  return True
-
-              if needle not in s:
-                  msg = f"marker not found in {path}: {needle!r}"
-                  if required:
-                      raise SystemExit(msg)
-                  print("optional skip:", msg)
-                  return False
-
-              write(path, s.replace(needle, block + needle, 1))
-              print(f"patched: {path} [{tag}]")
-              return True
-
-          def replace_literal(path, old, new, tag, required=True):
-              s = read(path)
-              if s is None:
-                  msg = f"missing file: {path}"
-                  if required:
-                      raise SystemExit(msg)
-                  print("optional skip:", msg)
-                  return False
-
-              if tag in s:
-                  print(f"already patched: {path} [{tag}]")
-                  return True
-
-              if old not in s:
-                  msg = f"marker not found in {path}: {old[:120]!r}"
-                  if required:
-                      raise SystemExit(msg)
-                  print("optional skip:", msg)
-                  return False
-
-              write(path, s.replace(old, new, 1))
-              print(f"patched: {path} [{tag}]")
-              return True
-
-          def re_patch(path, pattern, repl, tag, required=True, flags=re.S):
-              s = read(path)
-              if s is None:
-                  msg = f"missing file: {path}"
-                  if required:
-                      raise SystemExit(msg)
-                  print("optional skip:", msg)
-                  return False
-
-              if tag in s:
-                  print(f"already patched: {path} [{tag}]")
-                  return True
-
-              new, n = re.subn(pattern, repl, s, count=1, flags=flags)
-              if n == 0:
-                  msg = f"regex marker not found in {path}: {pattern[:120]!r}"
-                  if required:
-                      raise SystemExit(msg)
-                  print("optional skip:", msg)
-                  return False
-
-              write(path, new)
-              print(f"patched: {path} [{tag}]")
-              return True
-
-          # Required documented manual hooks: stat, execve/execveat, faccessat, reboot.
-
-          insert_before_literal(
-              "fs/stat.c",
-              "#if !defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_SYS_NEWFSTATAT)",
-              '''#ifdef CONFIG_KSU_MANUAL_HOOK
-          /* ReSukiSU manual hook: stat externs */
-          __attribute__((hot))
-          extern int ksu_handle_stat(int *dfd, const char __user **filename_user,
-                                     int *flags);
-          extern void ksu_handle_newfstat_ret(unsigned int *fd,
-                                              struct stat __user **statbuf_ptr);
-          #if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
-          extern void ksu_handle_fstat64_ret(unsigned long *fd,
-                                             struct stat64 __user **statbuf_ptr);
-          #endif
-          #endif
-
-          ''',
-              "ReSukiSU manual hook: stat externs",
-              required=True,
-          )
-
-          re_patch(
-              "fs/stat.c",
-              r'(\n\s*int error;\n\n)(\s*error = vfs_fstatat\(dfd, filename, &stat, flag\);)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: stat path */\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\2',
-              "ReSukiSU manual hook: stat path",
-              required=True,
-          )
-
-          re_patch(
-              "fs/stat.c",
-              r'(\n\s*if \(!error\)\n\s*error = cp_new_stat\(&stat, statbuf\);\n\n)(\s*return error;)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: newfstat ret */\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n\2',
-              "ReSukiSU manual hook: newfstat ret",
-              required=False,
-          )
-
-          # NOTE:
-          # Do NOT blindly inject ksu_handle_fstat64_ret() here.
-          # Samsung's fs/stat.c has cp_new_stat64() paths where the syscall
-          # variable is dfd, not fd, which caused:
-          #   fs/stat.c: error: use of undeclared identifier 'fd'
-          # The core required stat hook above is kept; fstat64-ret is skipped
-          # unless you hand-patch the exact SYSCALL_DEFINE2(fstat64) body.
-
-          re_patch(
-              "fs/exec.c",
-              r'(\nint do_execve\(struct filename \*filename,)',
-              r'#ifdef CONFIG_KSU_MANUAL_HOOK\n/* ReSukiSU manual hook: execveat extern */\n__attribute__((hot))\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n                               void *argv, void *envp, int *flags);\n#endif\n\n\1',
-              "ReSukiSU manual hook: execveat extern",
-              required=True,
-          )
-
-          re_patch(
-              "fs/exec.c",
-              r'(\n\s*struct user_arg_ptr argv = \{ \.ptr\.native = __argv \};\n\s*struct user_arg_ptr envp = \{ \.ptr\.native = __envp \};\n)(\s*return do_execveat_common\(AT_FDCWD, filename, argv, envp, 0\);)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: do_execve */\n\tint ksu_fd = AT_FDCWD;\n\tint ksu_flags = 0;\n\tksu_handle_execveat(&ksu_fd, &filename, &argv, &envp, &ksu_flags);\n\treturn do_execveat_common(ksu_fd, filename, argv, envp, ksu_flags);\n#endif\n\2',
-              "ReSukiSU manual hook: do_execve",
-              required=True,
-          )
-
-          re_patch(
-              "fs/exec.c",
-              r'(\n\s*struct user_arg_ptr envp = \{ \.ptr\.native = __envp \};\n\n)(\s*return do_execveat_common\(fd, filename, argv, envp, flags\);)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: do_execveat */\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n\2',
-              "ReSukiSU manual hook: do_execveat",
-              required=True,
-          )
-
-          re_patch(
-              "fs/exec.c",
-              r'(\n\s*struct user_arg_ptr envp = \{\n\s*\.is_compat = true,\n\s*\.ptr\.compat = __envp,\n\s*\};\n)(\s*return do_execveat_common\(AT_FDCWD, filename, argv, envp, 0\);)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: compat_do_execve */\n\tint ksu_fd = AT_FDCWD;\n\tint ksu_flags = 0;\n\tksu_handle_execveat(&ksu_fd, &filename, &argv, &envp, &ksu_flags);\n\treturn do_execveat_common(ksu_fd, filename, argv, envp, ksu_flags);\n#endif\n\2',
-              "ReSukiSU manual hook: compat_do_execve",
-              required=False,
-          )
-
-          re_patch(
-              "fs/exec.c",
-              r'(\n\s*struct user_arg_ptr envp = \{\n\s*\.is_compat = true,\n\s*\.ptr\.compat = __envp,\n\s*\};\n\n)(\s*return do_execveat_common\(fd, filename, argv, envp, flags\);)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: compat_do_execveat */\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n\2',
-              "ReSukiSU manual hook: compat_do_execveat",
-              required=False,
-          )
-
-          insert_before_literal(
-              "fs/open.c",
-              "long do_faccessat(int dfd, const char __user *filename, int mode)",
-              '''#ifdef CONFIG_KSU_MANUAL_HOOK
-          /* ReSukiSU manual hook: faccessat extern (4.19 no flags param) */
-          __attribute__((hot))
-          extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
-                                          int *mode, int *flags);
-          #endif
-
-          ''',
-              "ReSukiSU manual hook: faccessat extern",
-              required=True,
-          )
-
-          re_patch(
-              "fs/open.c",
-              r'(unsigned int lookup_flags = LOOKUP_FOLLOW;\n\n)(\s*if \(mode & ~S_IRWXO\))',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: do_faccessat (4.19: fabricate flags) */\n\tint ksu_flags = 0;\n\tksu_handle_faccessat(&dfd, &filename, &mode, &ksu_flags);\n#endif\n\2',
-              "ReSukiSU manual hook: do_faccessat",
-              required=True,
-          )
-
-          insert_before_literal(
-              "kernel/reboot.c",
-              "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,",
-              '''#ifdef CONFIG_KSU_MANUAL_HOOK
-          /* ReSukiSU manual hook: reboot extern */
-          extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,
-                                           void __user **arg);
-          #endif
-
-          ''',
-              "ReSukiSU manual hook: reboot extern",
-              required=True,
-          )
-
-          re_patch(
-              "kernel/reboot.c",
-              r'(\n\s*char buffer\[256\];\n\s*int ret = 0;\n\n)(\s*/\* We only trust the superuser with rebooting the system\. \*/)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: sys_reboot */\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n\2',
-              "ReSukiSU manual hook: sys_reboot",
-              required=True,
-          )
-
-          # Optional documented/related hooks. Best-effort only.
-
-          insert_before_literal(
-              "drivers/input/input.c",
-              "void input_event(struct input_dev *dev,",
-              '''#ifdef CONFIG_KSU_MANUAL_HOOK
-          /* ReSukiSU manual hook: input externs */
-          extern bool ksu_input_hook __read_mostly;
-          extern int ksu_handle_input_handle_event(unsigned int *type,
-                                                   unsigned int *code, int *value);
-          #endif
-
-          ''',
-              "ReSukiSU manual hook: input externs",
-              required=False,
-          )
-
-          re_patch(
-              "drivers/input/input.c",
-              r'(void input_event\(struct input_dev \*dev,.*?\{\n\s*unsigned long flags;\n\n)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: input_event */\n\tif (unlikely(ksu_input_hook))\n\t\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n',
-              "ReSukiSU manual hook: input_event",
-              required=False,
-          )
-
-          insert_before_literal(
-              "kernel/sys.c",
-              "long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)",
-              '''#ifdef CONFIG_KSU_MANUAL_HOOK
-          /* ReSukiSU manual hook: setresuid extern */
-          extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
-          #endif
-
-          ''',
-              "ReSukiSU manual hook: setresuid extern",
-              required=False,
-          )
-
-          re_patch(
-              "kernel/sys.c",
-              r'(long __sys_setresuid\(uid_t ruid, uid_t euid, uid_t suid\)\n\{.*?kuid_t kruid, keuid, ksuid;\n\s*bool ruid_new, euid_new, suid_new;\n\n)',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: __sys_setresuid */\n\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\n',
-              "ReSukiSU manual hook: __sys_setresuid",
-              required=False,
-          )
-
-          insert_before_literal(
-              "fs/read_write.c",
-              "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)",
-              '''#ifdef CONFIG_KSU_MANUAL_HOOK
-          /* ReSukiSU manual hook: sys_read externs */
-          extern bool ksu_init_rc_hook __read_mostly;
-          extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,
-                          char __user **buf_ptr, size_t *count_ptr);
-          #endif
-
-          ''',
-              "ReSukiSU manual hook: sys_read externs",
-              required=False,
-          )
-
-          re_patch(
-              "fs/read_write.c",
-              r'(SYSCALL_DEFINE3\(read, unsigned int, fd, char __user \*, buf, size_t, count\)\n\{\n)\s*return ksys_read\(fd, buf, count\);',
-              r'\1#ifdef CONFIG_KSU_MANUAL_HOOK\n\t/* ReSukiSU manual hook: sys_read body */\n\tif (unlikely(ksu_init_rc_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n\treturn ksys_read(fd, buf, count);',
-              "ReSukiSU manual hook: sys_read body",
-              required=False,
-          )
-
-          # Optional SELinux exports.
-          replace_literal(
-              "security/selinux/ss/services.c",
-              "static DEFINE_RWLOCK(policy_rwlock);",
-              "DEFINE_RWLOCK(policy_rwlock); /* ReSukiSU optional: policy_rwlock export */",
-              "ReSukiSU optional: policy_rwlock export",
-              required=False,
-          )
-
-          replace_literal(
-              "security/selinux/hooks.c",
-              "static struct security_operations selinux_ops",
-              "struct security_operations selinux_ops /* ReSukiSU optional: selinux_ops export */",
-              "ReSukiSU optional: selinux_ops export",
-              required=False,
-          )
-
-          replace_literal(
-              "security/selinux/selinuxfs.c",
-              "static DEFINE_MUTEX(sel_mutex);",
-              "DEFINE_MUTEX(sel_mutex); /* ReSukiSU optional: sel_mutex export */",
-              "ReSukiSU optional: sel_mutex export",
-              required=False,
-          )
-
-          print("ReSukiSU documented manual integration patcher finished.")
-          PY
-
-          python3 apply_resukisu_manual_hooks.py
-
-          echo "===== Verify manual hook symbols ====="
+          echo "===== MANUAL HOOK SYMBOLS ====="
           grep -R "ksu_handle_stat\|ksu_handle_newfstat_ret\|ksu_handle_fstat64_ret\|ksu_handle_execveat\|ksu_handle_faccessat\|ksu_handle_sys_reboot\|ksu_handle_setresuid\|ksu_handle_sys_read\|ksu_handle_input_handle_event" \
             fs/stat.c fs/exec.c fs/open.c kernel/reboot.c kernel/sys.c fs/read_write.c drivers/input/input.c || true
 
       - name: Build ReSukiSU kernel
+        run: bash scripts/build_kernel.sh
+
+      - name: Check avbtool
+        run: python3 tools/avbtool.py --help >/dev/null
+
+      - name: Repack boot.img with ReSukiSU kernel
         run: |
           set -e
-
-          cd work/kernel
-
-          export PLATFORM_VERSION=16
-          export TARGET_SOC=s5e5515
-          export ARCH=arm64
-          # 4.19 Samsung kernel Makefile hardcodes ../toolchain/clang/host/linux-x86/clang-r383902/bin/clang.
-          # That relative path may be resolved from either the source root or O= build dir.
-          # Populate symlinks at both candidate locations.
-          setup_toolchain_at() {
-            local base="$1"
-            mkdir -p "$base/toolchain/clang/host/linux-x86/clang-r383902/bin"
-            ln -sf /usr/lib/llvm-14/bin/clang    "$base/toolchain/clang/host/linux-x86/clang-r383902/bin/clang"
-            ln -sf /usr/lib/llvm-14/bin/clang-14 "$base/toolchain/clang/host/linux-x86/clang-r383902/bin/clang-14"
-            for t in ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-strip llvm-as; do
-              ln -sf /usr/lib/llvm-14/bin/$t "$base/toolchain/clang/host/linux-x86/clang-r383902/bin/$t"
-            done
-          }
-          setup_gcc_at() {
-            local base="$1"
-            mkdir -p "$base/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin"
-            for t in gcc g++ ld ar nm objcopy objdump readelf strip as ranlib addr2line strings size gcov ld.bfd ld.gold; do
-              src="/usr/bin/aarch64-linux-gnu-$t"
-              [ -x "$src" ] && ln -sf "$src" "$base/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-$t"
-            done
-            mkdir -p "$base/toolchain/gcc/linux-x86/arm/arm-linux-androideabi-4.9/bin"
-            for t in gcc g++ ld ar nm objcopy objdump readelf strip as ranlib addr2line strings size; do
-              src="/usr/bin/arm-linux-gnueabi-$t"
-              [ -x "$src" ] && ln -sf "$src" "$base/toolchain/gcc/linux-x86/arm/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-$t"
-            done
-          }
-          setup_toolchain_at ..                            # work/kernel/../toolchain
-          setup_toolchain_at .                             # work/kernel/toolchain (in-source)
-          mkdir -p out_resukisu && setup_toolchain_at out_resukisu   # work/kernel/out_resukisu/toolchain
-          setup_gcc_at ..
-          setup_gcc_at .
-          setup_gcc_at out_resukisu
-          ls -la ../toolchain/clang/host/linux-x86/clang-r383902/bin/clang toolchain/clang/host/linux-x86/clang-r383902/bin/clang
-
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          export CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
-
-          # Blanket -Werror in Makefile overrides KCFLAGS. Append -Wno-error flags at end of Makefile.
-          {
-            echo ""
-            echo "# Injected by R880 workflow: blanket -Wno-error (clang-14 vs Samsung 4.19 is too noisy)"
-            echo "KBUILD_CFLAGS += -Wno-error -Wno-unknown-warning-option"
-            echo "KBUILD_CFLAGS += -Wno-error=implicit-function-declaration"
-          } >> Makefile
-          tail -6 Makefile
-
-          # Strip local -Werror from subdir Makefiles (Samsung drivers/net/wireless/* add their own)
-          echo "===== Stripping local -Werror from subdir Kbuilds/Makefiles ====="
-          grep -rlE "\-Werror" --include=Makefile --include=Kbuild . 2>/dev/null | while read f; do
-            sed -i -E 's/-Werror([=[:alnum:]_-]*)/-Wno-error\1/g' "$f"
-          done
-          echo "Sample post-strip check on wireless driver:"
-          grep -n "Werror" drivers/net/wireless/broadcom/bcmdhd_101_16/Makefile 2>/dev/null | head -5 || true
-
-          # Samsung sources sometimes reference soc/samsung/exynos/*.h though headers live in soc/samsung/*.h.
-          # Symlink the exynos subdir back to samsung so those includes resolve.
-          if [ -d include/soc/samsung ] && [ ! -e include/soc/samsung/exynos ]; then
-            ln -s . include/soc/samsung/exynos
-            echo "Symlinked include/soc/samsung/exynos -> ."
-          fi
-          export KBUILD_BUILD_USER=dpi
-          export KBUILD_BUILD_HOST=VPHORC629
-          export PATH="/usr/lib/llvm-14/bin:$PATH"
-
-          # 4.19 dtc host build fails with modern binutils (-fno-common default).
-          # Belt-and-suspenders: env vars + hard patch dtc-lexer.l to declare yylloc extern.
-          export KBUILD_HOSTCFLAGS="-fcommon"
-          export HOSTCFLAGS="-fcommon"
-          export KCFLAGS="-fcommon"
-
-          if grep -q "^YYLTYPE yylloc;" scripts/dtc/dtc-lexer.l 2>/dev/null; then
-            sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/' scripts/dtc/dtc-lexer.l
-            echo "Patched dtc-lexer.l (yylloc -> extern)"
-          fi
-          if grep -q "^YYLTYPE yylloc;" scripts/dtc/dtc-lexer.lex.c_shipped 2>/dev/null; then
-            sed -i 's/^YYLTYPE yylloc;/extern YYLTYPE yylloc;/' scripts/dtc/dtc-lexer.lex.c_shipped
-            echo "Patched dtc-lexer.lex.c_shipped (yylloc -> extern)"
-          fi
-
-          make O=out_resukisu exynos5515-freshbs_defconfig HOSTCFLAGS="-fcommon"
-
-          printf "" > .scmversion
-
-          ./scripts/config --file out_resukisu/.config --set-str LOCALVERSION "-33003255-abR880XXU2JZC2" || true
-          ./scripts/config --file out_resukisu/.config -d LOCALVERSION_AUTO || true
-
-          # Disable Samsung/custom-kernel blockers if present.
-          ./scripts/config --file out_resukisu/.config -d MODULE_SIG_PROTECT || true
-          ./scripts/config --file out_resukisu/.config -d UH || true
-          ./scripts/config --file out_resukisu/.config -d RKP || true
-          ./scripts/config --file out_resukisu/.config -d KDP || true
-          ./scripts/config --file out_resukisu/.config -d SECURITY_DEFEX || true
-          ./scripts/config --file out_resukisu/.config -d SVSMC || true
-          ./scripts/config --file out_resukisu/.config -d SAMSUNG_PRODUCT_SHIP || true
-
-          # ReSukiSU documented build options.
-          ./scripts/config --file out_resukisu/.config -e KSU || true
-          ./scripts/config --file out_resukisu/.config -e KERNELSU || true
-          ./scripts/config --file out_resukisu/.config -e RESUKISU || true
-          ./scripts/config --file out_resukisu/.config -e KSU_MANUAL_HOOK || true
-
-          # Disable 32-bit compat VDSO only — keep COMPAT enabled (drivers depend on it)
-          ./scripts/config --file out_resukisu/.config -d COMPAT_VDSO || true
-          # Disable Samsung debug testing infra (broken include path in Samsung 4.19 source)
-          ./scripts/config --file out_resukisu/.config -d SEC_DEBUG || true
-          ./scripts/config --file out_resukisu/.config -d SEC_DEBUG_TEST || true
-          # Disable Infineon wifi driver (missing CFG80211_* macros; R880 uses Broadcom)
-          ./scripts/config --file out_resukisu/.config -d IFX43012 || true
-          # Trim kernel to fit stock boot partition (KSU adds ~500 KB; disable debug info)
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO || true
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO_REDUCED || true
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO_SPLIT || true
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO_DWARF4 || true
-          ./scripts/config --file out_resukisu/.config -d DEBUG_INFO_BTF || true
-          ./scripts/config --file out_resukisu/.config -d GDB_SCRIPTS || true
-          ./scripts/config --file out_resukisu/.config -e KALLSYMS_ALL || true
-
-          # Optional documented manual-hook helpers. Unknown symbols are dropped by olddefconfig.
-          ./scripts/config --file out_resukisu/.config -e KSU_MANUAL_HOOK_AUTO_INPUT_HOOK || true
-          ./scripts/config --file out_resukisu/.config -e KSU_MANUAL_HOOK_AUTO_SETUID_HOOK || true
-          ./scripts/config --file out_resukisu/.config -e KSU_MANUAL_HOOK_AUTO_INITRC_HOOK || true
-
-          make O=out_resukisu olddefconfig
-
-          echo "===== CONFIG CHECK ====="
-          grep -Ei "LOCALVERSION|KSU|KERNELSU|RESUKISU|KSU_MANUAL_HOOK|MODULE_SIG_PROTECT|CONFIG_UH|CONFIG_RKP|CONFIG_KDP|CONFIG_SECURITY_DEFEX|CONFIG_SVSMC|CONFIG_SAMSUNG_PRODUCT_SHIP" out_resukisu/.config || true
-
-          echo "===== SAMSUNG BLOCKER STRICT CHECK ====="
-          BAD=0
-          for sym in \
-            CONFIG_MODULE_SIG_PROTECT \
-            CONFIG_UH \
-            CONFIG_RKP \
-            CONFIG_KDP \
-            CONFIG_SECURITY_DEFEX \
-            CONFIG_SVSMC \
-            CONFIG_SAMSUNG_PRODUCT_SHIP
-          do
-            if grep -q "^${sym}=y" out_resukisu/.config; then
-              echo "ERROR: $sym is still enabled"
-              BAD=1
-            fi
-          done
-
-          if [ "$BAD" = "1" ]; then
-            echo "Samsung blocker config still enabled. Stop build."
-            exit 1
-          fi
-
-          make O=out_resukisu -j"$(nproc)"
-
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          # Prefer compressed kernel to fit into stock partition size (stock is gzipped)
-          if [ -f out_resukisu/arch/arm64/boot/Image.gz ]; then
-            cp out_resukisu/arch/arm64/boot/Image.gz "$GITHUB_WORKSPACE/dist/Image-ReSukiSU-R880"
-            echo "Using Image.gz"
-          elif [ -f out_resukisu/arch/arm64/boot/Image.lz4 ]; then
-            cp out_resukisu/arch/arm64/boot/Image.lz4 "$GITHUB_WORKSPACE/dist/Image-ReSukiSU-R880"
-            echo "Using Image.lz4"
-          else
-            gzip -9 -k -c out_resukisu/arch/arm64/boot/Image > "$GITHUB_WORKSPACE/dist/Image-ReSukiSU-R880"
-            echo "Manually gzipped Image"
-          fi
-          cp out_resukisu/.config "$GITHUB_WORKSPACE/dist/resukisu.config"
-
-          echo "===== BUILT KERNEL IMAGE ====="
-          ls -lh "$GITHUB_WORKSPACE/dist/Image-ReSukiSU-R880"
-
-      - name: Prepare stock firmware images
-        run: |
-          set -e
-
-          mkdir -p work/firmware
-
-          normalize_img() {
-            name="$1"
-
-            if [ -f "firmware/${name}.img" ]; then
-              cp "firmware/${name}.img" "work/firmware/${name}.img"
-              return 0
-            fi
-
-            if [ -f "firmware/${name}.img.lz4" ]; then
-              lz4 -d -f "firmware/${name}.img.lz4" "work/firmware/${name}.img"
-              return 0
-            fi
-
-            echo "Missing ${name}.img or ${name}.img.lz4"
-            exit 1
-          }
-
-          normalize_img boot
-          normalize_img vbmeta
-
-          echo "===== NORMALIZED FIRMWARE IMAGES ====="
-          ls -lh work/firmware
-
-      - name: Download avbtool
-        run: |
-          set -e
-
-          echo "===== Download avbtool with retries/fallbacks ====="
-
-          if [ -f "tools/avbtool.py" ]; then
-            echo "Using repo-local tools/avbtool.py"
-            cp tools/avbtool.py avbtool.py
-          else
-            mkdir -p tools
-
-            rm -f avbtool.py avbtool.py.b64
-
-            echo "Trying official AOSP googlesource copy..."
-            for attempt in 1 2 3 4 5 6 7; do
-              echo "Attempt ${attempt}"
-              if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
-                -o avbtool.py.b64 \
-                "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT"; then
-                if base64 -d avbtool.py.b64 > avbtool.py 2>/dev/null && [ -s avbtool.py ]; then
-                  echo "Downloaded avbtool.py from googlesource"
-                  break
-                fi
-              fi
-              sleep 5
-            done
-
-            if [ ! -s avbtool.py ]; then
-              echo "Googlesource failed. Trying GitHub raw mirror..."
-              curl -fsSL --retry 10 --retry-all-errors --retry-delay 5 \
-                -o avbtool.py \
-                https://raw.githubusercontent.com/aosp-mirror/platform_external_avb/master/avbtool.py
-            fi
-
-            if [ ! -s avbtool.py ]; then
-              echo "Raw mirror failed. Cloning GitHub mirror..."
-              git clone --depth=1 https://github.com/aosp-mirror/platform_external_avb.git tools/platform_external_avb
-              cp tools/platform_external_avb/avbtool.py avbtool.py
-            fi
-          fi
-
-          chmod +x avbtool.py
-
-          echo "===== avbtool check ====="
-          python3 avbtool.py --help >/dev/null
-          python3 avbtool.py --version || true
-          echo "avbtool OK"
-
-      - name: Repack boot.img (v0/v1/v2 with ramdisk) with ReSukiSU Image
-        run: |
-          set -e
-
-          # R880 boot.img has kernel + ramdisk combined (no separate init_boot).
-          # Use AOSP mkbootimg/unpack_bootimg to preserve ramdisk, dtb, cmdline, etc.
+          # SM-R880 has no init_boot partition: boot.img contains kernel + ramdisk.
           git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg tools/mkbootimg
           UNPACK=tools/mkbootimg/unpack_bootimg.py
           MKBI=tools/mkbootimg/mkbootimg.py
 
           mkdir -p work/boot_unpack
-          python3 "$UNPACK" --boot_img work/firmware/boot.img --out work/boot_unpack --format=mkbootimg > work/boot_unpack/mkbootimg_args.txt
+          python3 "$UNPACK" --boot_img work/firmware/boot_stock.img \
+            --out work/boot_unpack --format=mkbootimg \
+            > work/boot_unpack/mkbootimg_args.txt
           cat work/boot_unpack/mkbootimg_args.txt
 
-          echo "===== Stock kernel file info ====="
+          echo "===== STOCK KERNEL FILE INFO ====="
           file work/boot_unpack/kernel
           ls -lh work/boot_unpack/kernel dist/Image-ReSukiSU-R880
 
-          # Swap kernel with our ReSukiSU Image
           cp dist/Image-ReSukiSU-R880 work/boot_unpack/kernel
+          python3 scripts/repack_boot.py \
+            "$MKBI" work/boot_unpack/mkbootimg_args.txt \
+            work/boot_unpack/kernel work/firmware/boot_resukisu_noavb.img
 
-          # Rebuild
-          ARGS=$(cat work/boot_unpack/mkbootimg_args.txt)
-          # Rewrite --kernel path to our replaced file (unpack_bootimg emits absolute paths under out dir)
-          python3 "$MKBI" $ARGS --output work/firmware/boot_resukisu_noavb.img
-
-          echo "===== Repacked boot info ====="
+          echo "===== REPACKED BOOT INFO ====="
           ls -lh work/firmware/boot_resukisu_noavb.img
 
-      - name: Generate local AVB key and re-footer boot/init_boot
+      - name: Re-footer boot.img with local AVB key
         run: |
           set -e
-
           mkdir -p avb_keys
-
           openssl genrsa -out avb_keys/r880_local_avb.pem 4096
 
           cp work/firmware/boot_resukisu_noavb.img work/firmware/boot.img
 
-          # Verified from stock R880XXU2JZC2 boot.img via avbtool info_image:
+          # Matches stock R880XXS2JZE1 boot.img: 36 MiB partition, rollback index 0.
           BOOT_PART_SIZE=37748736
           STOCK_RB=0
 
-          echo "===== Re-footer boot.img with local AVB key ====="
-          python3 avbtool.py erase_footer --image work/firmware/boot.img || true
-
-          python3 avbtool.py add_hash_footer \
+          python3 tools/avbtool.py erase_footer --image work/firmware/boot.img || true
+          python3 tools/avbtool.py add_hash_footer \
             --image work/firmware/boot.img \
             --partition_name boot \
             --partition_size "$BOOT_PART_SIZE" \
@@ -760,15 +204,14 @@ jobs:
             --key avb_keys/r880_local_avb.pem \
             --rollback_index "$STOCK_RB"
 
-          echo "===== boot AVB info ====="
-          python3 avbtool.py info_image --image work/firmware/boot.img || true
+          echo "===== BOOT AVB INFO ====="
+          python3 tools/avbtool.py info_image --image work/firmware/boot.img || true
 
-      - name: Generate new top-level vbmeta.img
+      - name: Generate vbmeta.img with local AVB key
         run: |
           set -e
-
           STOCK_RB=0
-          python3 avbtool.py make_vbmeta_image \
+          python3 tools/avbtool.py make_vbmeta_image \
             --output work/firmware/vbmeta.img \
             --algorithm SHA256_RSA4096 \
             --key avb_keys/r880_local_avb.pem \
@@ -776,20 +219,21 @@ jobs:
             --flags 3 \
             --include_descriptors_from_image work/firmware/boot.img
 
-          echo "===== New vbmeta info ====="
-          python3 avbtool.py info_image --image work/firmware/vbmeta.img
+          echo "===== VBMETA INFO ====="
+          python3 tools/avbtool.py info_image --image work/firmware/vbmeta.img
 
-      - name: Build plain POSIX Odin/NetOdin AP tar
+      - name: Build Odin/NetOdin AP tar and release notes
         run: |
           set -e
-
           mkdir -p final_ap
 
-          # NetOdin expects .img.lz4 members inside AP tar (Samsung Odin format)
-          lz4 -9 -f work/firmware/boot.img   final_ap/boot.img.lz4
-          lz4 -9 -f work/firmware/vbmeta.img final_ap/vbmeta.img.lz4
+          # NetOdin expects .img.lz4 members. Brokkr also requires the LZ4
+          # frame content-size field and max 1 MiB blocks (matching stock).
+          lz4 --content-size -B6 -9 -f work/firmware/boot.img   final_ap/boot.img.lz4
+          lz4 --content-size -B6 -9 -f work/firmware/vbmeta.img final_ap/vbmeta.img.lz4
 
-          tar --format=posix -H ustar -cf dist/R880_ReSukiSU_Complete_AP.tar -C final_ap boot.img.lz4 vbmeta.img.lz4
+          tar --format=posix -H ustar -cf dist/R880_ReSukiSU_Complete_AP.tar \
+            -C final_ap boot.img.lz4 vbmeta.img.lz4
 
           cp dist/R880_ReSukiSU_Complete_AP.tar dist/R880_ReSukiSU_Complete_AP.tar.md5
           md5sum dist/R880_ReSukiSU_Complete_AP.tar >> dist/R880_ReSukiSU_Complete_AP.tar.md5
@@ -805,30 +249,41 @@ jobs:
           SM-R880 Galaxy Watch4 Classic ReSukiSU Complete AP
 
           Target firmware:
-          - R880XXU2JZC2
-          - Android 16
-          - Security patch 2026-02-05
-          - Rollback index 2
+          - R880XXS2JZE1
+          - Android 16 / Wear OS 6.0 / One UI 8 Watch
+          - Security patch 2026-05-05
+          - Boot partition 37748736 bytes, AVB rollback index 0
 
-          Package contents:
-          - boot.img (kernel + stock ramdisk repacked)
-          - vbmeta.img
+          AP tar contents:
+          - boot.img.lz4 (ReSukiSU kernel + stock JZE1 ramdisk, local AVB footer)
+          - vbmeta.img.lz4 (flags 3, hash descriptor for boot, local AVB key)
 
           Included:
           - ReSukiSU setup.sh integration
-          - CONFIG_KSU=y
-          - CONFIG_KSU_MANUAL_HOOK=y
-          - documented manual hooks for stat, execve/execveat, faccessat, reboot
+          - CONFIG_KSU=y and CONFIG_KSU_MANUAL_HOOK=y
+          - required manual hooks: stat, execve/execveat, faccessat, reboot
           - best-effort optional hooks
-          - Samsung blocker configs disabled if present
+          - stock JZE1 config/ABI preserved (DEBUG_INFO_BTF_MODULES etc. kept)
+          - CONFIG_MODULE_SIG_PROTECT and Samsung blockers disabled
           - locally signed AVB footers and vbmeta flags 3
 
-          Flash only after bootloader unlock.
-          This AP tar is for SM-R880 R880XXU2JZC2 only.
+          Flash only on SM-R880 running R880XXS2JZE1 with an unlocked bootloader.
           EOF
 
           echo "===== DIST FILES ====="
           ls -lh dist
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r880-resukisu-build-${{ github.run_number }}
+          path: dist
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Verify build outputs
+        run: python3 scripts/verify_build.py
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
