@@ -1,492 +1,94 @@
-# Porting R960-ReSukiSU to Other Galaxy Watches
+# R880 build and porting guide
 
-This guide is for people who want to fork this project and adapt it to another Samsung Galaxy Watch model, such as a Galaxy Watch4, Watch5, Watch6, or Watch7 variant.
+This guide explains how the workflow builds a rooted ReSukiSU boot image for
+the **Samsung Galaxy Watch 4 Classic 42 mm Wi-Fi (`SM-R880` / `wisebs`)** on
+**`R880XXS2JZE1`**, and what to change when porting the workflow to another
+firmware or watch.
 
-The original project was built for:
+See [`README.md`](README.md) for the short version and flashing steps.
 
-| Item | SM-R960 reference value |
+---
+
+## 1. Target values
+
+| Item | R880 JZE1 value |
 |---|---|
-| Device | Samsung Galaxy Watch6 Classic |
-| Model | `SM-R960` |
-| Codename | `wise6bl` |
-| Product | `wise6blue` |
-| Firmware | `R960XXU2CZB6` |
-| Android | `16` |
-| Kernel | `5.15.180-33003255-abR960XXU2CZB6` |
-| Platform | `s5e5515` / `erd5515` |
-| Root solution | ReSukiSU |
-| Bootloader | Unlocked required |
-
-> Do not flash SM-R960 builds on another watch. Every Galaxy Watch model has different firmware, boot images, partition sizes, kernel source, defconfig, rollback index, and AVB metadata.
-
----
-
-## What this repo does
-
-The SM-R960 workflow:
-
-1. Downloads Samsung Open Source kernel tarballs from a GitHub Release.
-2. Downloads stock firmware `boot.img`, `init_boot.img`, and `vbmeta.img` from a Bitfrost or however you can get your stock firmware.
-3. Extracts Samsung kernel source.
-4. Applies ReSukiSU.
-5. Applies Samsung/ReSukiSU manual hook patches.
-6. Disables Samsung custom-kernel blockers where present.
-7. Builds the custom kernel `Image`.
-8. Replaces the stock `boot.img` kernel with the custom `Image`.
-9. Re-footers `boot.img` and `init_boot.img`.
-10. Generates a new top-level `vbmeta.img`.
-11. Creates a flashable AP tar containing only:
-
-```text
-boot.img
-init_boot.img
-vbmeta.img
-```
-
-12. Publishes the AP tar and build artifacts to GitHub Releases.
+| Device | Galaxy Watch 4 Classic 42 mm Wi-Fi |
+| Model / codename | `SM-R880` / `wisebs` |
+| Firmware | `R880XXS2JZE1` (base `R880XXU2JZC2`) |
+| Android / Wear OS | 16 / Wear OS 6.0 / One UI 8 Watch (API 36) |
+| Security patch | `2026-05-05` |
+| Expected kernel release | `5.15.180-33003255-abR880XXS2JZE1` |
+| Platform | `s5e5515` |
+| Architecture | `arm64` kernel, 32-bit `armeabi-v7a` userspace |
+| Boot partition size | `37748736` bytes (36 MiB) |
+| Separate `init_boot` | **No** — kernel and ramdisk are both in `boot.img` |
+| Stock AVB rollback index | `0` |
+| Stock AVB algorithm | `SHA256_RSA4096` |
+| Stock kernel compression | gzip |
+| Stock boot header | v2, page size `2048` |
+| Module layout CRC marker | `0xbf88116a` (`b"\x6a\x11\x88\xbf"`) |
 
 ---
 
-# 1. Requirements
+## 2. How the build works
 
-You need:
+### 2.1 Source tarballs
 
-- An unlocked bootloader.
-- Stock firmware for your exact watch build.
-- Samsung Open Source kernel package for your watch model/build, or the closest available matching release.
-- A working recovery method with Odin, NetOdin, Brokkr, or your preferred Samsung flashing tool.
-- GitHub account.
-- GitHub Actions enabled.
-- ReSukiSU Manager APK compatible with your watch userspace ABI, usually ARM/ARMv7 on older Wear OS builds.
+Two assets from the `source-tarballs` release are required:
 
----
+- `Kernel.tar.gz` — base Samsung kernel source tree.
+- `R865FXXS2JZE1_kernel.tar.gz` — JZE1 source overlay (extracted with
+  `--strip-components=1` over the base tree).
 
-# 2. Collect target watch information
+The workflow checks that `make -s kernelversion` reports `5.15.180` before
+building.
 
-Run this from the target watch shell:
+### 2.2 Kernel config
 
-```sh
-echo "===== BASIC KERNEL INFO ====="
-uname -a
-uname -r
-cat /proc/version 2>/dev/null
+The build does **not** use the in-tree `s5e5515-freshus_defconfig`. That
+defconfig targets the non-Classic sensor hub; the R880 Classic (`wisebs`)
+needs `CONFIG_SENSORS_SSP_WISE=y`.
 
-echo
-echo "===== DEVICE / BUILD PROPS ====="
-getprop ro.product.model
-getprop ro.product.device
-getprop ro.product.name
-getprop ro.product.vendor.device
-getprop ro.bootloader
-getprop ro.build.PDA
-getprop ro.build.version.incremental
-getprop ro.build.fingerprint
-getprop ro.csc.sales_code
-getprop ro.build.version.release
-getprop ro.build.version.sdk
+Instead, `scripts/build_kernel.sh`:
 
-echo
-echo "===== BOOTLOADER / AVB STATE ====="
-getprop ro.boot.verifiedbootstate
-getprop ro.boot.vbmeta.device_state
-getprop ro.boot.flash.locked
-getprop ro.boot.warranty_bit
-getprop ro.boot.vbmeta.avb_version
-getprop ro.boot.vbmeta.digest
-getprop ro.boot.vbmeta.hash_alg
-getprop ro.boot.veritymode
+1. Pulls the gzip kernel out of the stock R880XXS2JZE1 `boot.img` with
+   `scripts/extract_boot_kernel.py`.
+2. Extracts the embedded config with `scripts/extract-ikconfig`.
+3. Verifies `CONFIG_SENSORS_SSP_WISE=y` and `CONFIG_SAMSUNG_PRODUCT_SHIP=y`
+   are present.
+4. Writes `.scmversion` as `-33003255-abR880XXS2JZE1` while leaving
+   `LOCALVERSION=""` and `LOCALVERSION_AUTO=y`.
+5. Verifies the configured `kernelrelease` is exactly
+   `5.15.180-33003255-abR880XXS2JZE1`.
 
-echo
-echo "===== HARDWARE ====="
-getprop ro.boot.hardware
-getprop ro.hardware
-getprop ro.board.platform
-getprop ro.product.board
+### 2.3 ReSukiSU and manual hooks
 
-echo
-echo "===== BLOCK PARTITIONS ====="
-ls -l /dev/block/by-name 2>/dev/null | grep -Ei "boot|init_boot|vendor_boot|dtbo|vbmeta|recovery|kernel"
+`scripts/apply_resukisu_manual_hooks.py` runs after the ReSukiSU `setup.sh`
+and adds:
 
-echo
-echo "===== PROC PARTITIONS ====="
-cat /proc/partitions 2>/dev/null | grep -Ei "boot|dtbo|vbmeta|mmc|sda|sdb|dm-"
+- **Required hooks:** `stat`, `execve`/`execveat`, `faccessat`, `reboot`.
+- **Best-effort optional hooks:** input, `setresuid`, sysread, SELinux
+  exports.
 
-echo
-echo "===== KERNEL CONFIG ====="
-ls -l /proc/config.gz 2>/dev/null
-zcat /proc/config.gz 2>/dev/null | grep -Ei "CONFIG_LOCALVERSION|CONFIG_IKCONFIG|CONFIG_GKI|CONFIG_KPROBES|CONFIG_MODULES|CONFIG_MODULE_SIG|CONFIG_LTO|CONFIG_CC_IS_CLANG|CONFIG_ARM64|CONFIG_ANDROID|CONFIG_SECURITY_SELINUX|CONFIG_OVERLAY_FS|CONFIG_KALLSYMS|CONFIG_KALLSYMS_ALL"
-```
+It is idempotent: a hook already tagged in a source file is skipped.
 
-Save this output. You will use it to edit the workflow.
+Do **not** blindly add `ksu_handle_fstat64_ret()` in `fs/stat.c`. Samsung's
+JZE1 `stat.c` has `cp_new_stat64()` paths where the syscall variable is `dfd`
+rather than `fd`; injecting it produced `use of undeclared identifier 'fd'`.
+The required stat hooks above are kept, and the fstat64-ret hook is skipped
+unless the exact `SYSCALL_DEFINE2(fstat64)` body is hand-patched.
 
----
+### 2.4 Samsung blockers and stock ABI
 
-# 3. Values you must change for another watch
-
-Do not reuse the SM-R960 values unless your target watch really matches them.
-
-| Value | What it means | SM-R960 example |
-|---|---|---|
-| `MODEL` | Watch model | `SM-R960` |
-| `DEVICE` | Device codename | `wise6bl` |
-| `PRODUCT` | Product name | `wise6blue` |
-| `FIRMWARE` | Firmware build | `R960XXU2CZB6` |
-| `ANDROID_VERSION` | Android version | `16` |
-| `SECURITY_PATCH` | Boot security patch prop | `2026-02-05` |
-| `KERNEL_VERSION` | Kernel version | `5.15.180` |
-| `LOCALVERSION` | Kernel suffix from `uname -r` | `-33003255-abR960XXU2CZB6` |
-| `TARGET_SOC` | Platform/SOC | `s5e5515` |
-| `DEFCONFIG` | Kernel defconfig | `s5e5515-wise6blue_defconfig` |
-| `BOOT_PARTITION_SIZE` | boot partition size in bytes | `50331648` |
-| `INIT_BOOT_PARTITION_SIZE` | init_boot partition size in bytes | `16777216` |
-| `ROLLBACK_INDEX` | AVB rollback index | `2` |
-
----
-
-# 4. Calculate partition sizes
-
-From `/proc/partitions`, sizes are shown in KiB.
-
-Example:
+The stock config embeds an absolute build-host path for the symbol whitelist;
+the script replaces it with the in-tree path:
 
 ```text
-259        9      49152 mmcblk0p17
+CONFIG_UNUSED_KSYMS_WHITELIST="gki/abi_symbollist.raw"
 ```
 
-Convert KiB to bytes:
-
-```text
-49152 * 1024 = 50331648
-```
-
-So the boot partition size is:
-
-```text
-50331648
-```
-
-Use your watch's values, not the SM-R960 values.
-
----
-
-# 5. Fork the repo
-
-1. Fork the repo.
-2. Rename it for your watch if wanted.
-
-Examples:
-
-```text
-R860-ReSukiSU
-R870-ReSukiSU
-R890-ReSukiSU
-R920-ReSukiSU
-R930-ReSukiSU
-R960-ReSukiSU
-```
-
-3. Update the README and workflow names.
-4. Keep workflow release commands using:
-
-```yaml
---repo "${{ github.repository }}"
-```
-
-That lets the workflow keep working after repo renames.
-
----
-
-# 6. Upload Samsung kernel source tarballs
-
-Create a GitHub Release named:
-
-```text
-source-tarballs
-```
-
-Upload the Samsung Open Source kernel tarballs for your watch.
-
-Example assets:
-
-```text
-Kernel.tar.gz
-YOUR_MODEL_KERNEL.tar.gz
-```
-
-If your files have different names, update the workflow to match.
-
-## GitHub CLI example
-
-```sh
-REPO="YourGitHubName/YourRepoName"
-
-gh release create source-tarballs   --repo "$REPO"   --title "Samsung Open Source kernel tarballs"   --notes "Samsung Open Source kernel tarballs for this watch."
-
-gh release upload source-tarballs   Kernel.tar.gz   YOUR_MODEL_KERNEL.tar.gz   --repo "$REPO"   --clobber
-```
-
----
-
-# 7. Upload stock firmware images
-
-Create another GitHub Release for stock firmware images.
-
-Recommended tag format:
-
-```text
-firmware-yourmodel-yourbuild
-```
-
-Example:
-
-```text
-firmware-r960-czb6
-```
-
-Upload:
-
-```text
-boot.img or boot.img.lz4
-init_boot.img or init_boot.img.lz4
-vbmeta.img or vbmeta.img.lz4
-```
-
-## GitHub CLI example
-
-```sh
-REPO="YourGitHubName/YourRepoName"
-
-gh release create firmware-yourmodel-yourbuild   --repo "$REPO"   --title "Stock firmware boot images"   --notes "Stock boot/init_boot/vbmeta images for target firmware."
-
-gh release upload firmware-yourmodel-yourbuild   boot.img.lz4   init_boot.img.lz4   vbmeta.img.lz4   --repo "$REPO"   --clobber
-```
-
----
-
-# 8. Edit the workflow for your watch
-
-Edit:
-
-```text
-.github/workflows/build-*.yml
-```
-
-## Update workflow name
-
-Example:
-
-```yaml
-name: Build SM-R860 ReSukiSU AP
-```
-
-## Update release input defaults
-
-```yaml
-source_release_tag:
-  default: "source-tarballs"
-
-firmware_release_tag:
-  default: "firmware-yourmodel-yourbuild"
-```
-
-## Update source tarball filenames
-
-Original SM-R960 style:
-
-```sh
-test -f source/Kernel.tar.gz
-test -f source/R960XXU1CYK2_Kernel.tar.gz
-```
-
-Change to your uploaded filenames:
-
-```sh
-test -f source/Kernel.tar.gz
-test -f source/YOUR_MODEL_KERNEL.tar.gz
-```
-
-And extraction:
-
-```sh
-tar -xzf source/Kernel.tar.gz -C work/kernel
-tar -xzf source/YOUR_MODEL_KERNEL.tar.gz -C work/kernel --strip-components=1
-```
-
-## Update defconfig
-
-Find defconfigs:
-
-```sh
-find work/kernel/arch/arm64/configs -type f | sort
-```
-
-Original SM-R960:
-
-```sh
-make O=out_resukisu s5e5515-wise6blue_defconfig
-```
-
-Replace with the correct defconfig for your watch:
-
-```sh
-make O=out_resukisu YOUR_DEFCONFIG
-```
-
-## Update platform variables
-
-Original:
-
-```sh
-export TARGET_SOC=s5e5515
-export ARCH=arm64
-export LLVM=1
-export LLVM_IAS=1
-```
-
-Update `TARGET_SOC` if your Samsung source README or build scripts require a different value.
-
-## Update LOCALVERSION
-
-Get this from:
-
-```sh
-uname -r
-```
-
-Example:
-
-```text
-5.15.180-33003255-abR960XXU2CZB6
-```
-
-The local version part is:
-
-```text
--33003255-abR960XXU2CZB6
-```
-
-Workflow line:
-
-```sh
-./scripts/config --file out_resukisu/.config --set-str LOCALVERSION "YOUR_LOCALVERSION" || true
-./scripts/config --file out_resukisu/.config -d LOCALVERSION_AUTO || true
-```
-
-## Update Android version and security patch
-
-Original:
-
-```sh
---prop com.android.build.boot.os_version:16
---prop com.android.build.boot.security_patch:2026-02-05
-```
-
-Change to your firmware values.
-
-## Update rollback index
-
-Original SM-R960 used:
-
-```sh
---rollback_index 2
-```
-
-Verify your rollback index using stock AVB info:
-
-```sh
-python3 avbtool.py info_image --image boot.img
-python3 avbtool.py info_image --image init_boot.img
-python3 avbtool.py info_image --image vbmeta.img
-```
-
-Do not lower rollback index. A lower value can cause:
-
-```text
-SW REV CHECK FAIL
-```
-
-## Update partition sizes
-
-Original:
-
-```sh
---partition_size 50331648   # boot
---partition_size 16777216   # init_boot
-```
-
-Replace with your target watch partition sizes.
-
-## Update output names
-
-Example:
-
-```text
-R860_ReSukiSU_AP.tar
-R860_ReSukiSU_AP.tar.md5
-Image-ReSukiSU-R860
-```
-
----
-
-# 9. ReSukiSU integration notes
-
-The workflow uses:
-
-```text
-https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh
-```
-
-The build should enable at least:
-
-```text
-CONFIG_KSU=y
-CONFIG_KSU_MANUAL_HOOK=y
-```
-
-The SM-R960 build also used:
-
-```text
-CONFIG_KSU_MULTI_MANAGER_SUPPORT=y
-```
-
-After boot, check:
-
-```sh
-zcat /proc/config.gz | grep -Ei "CONFIG_KSU|CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_MULTI_MANAGER_SUPPORT"
-```
-
----
-
-# 10. Manual hook notes
-
-For Samsung non-GKI kernels, ReSukiSU may need manual hooks in:
-
-```text
-fs/stat.c
-fs/exec.c
-fs/open.c
-kernel/reboot.c
-```
-
-The SM-R960 workflow kept the required hooks and removed a bad source-specific `fstat64_ret` injection that caused:
-
-```text
-error: use of undeclared identifier 'fd'
-ksu_handle_fstat64_ret(&fd, &statbuf);
-```
-
-When porting to another watch:
-
-1. Keep required hooks.
-2. Avoid optional hooks until the required-hook build works.
-3. Capture full compile logs.
-4. Fix one compile error at a time.
-
----
-
-# 11. Samsung custom-kernel blockers
-
-The workflow attempts to disable these if present:
+The following Samsung blockers are disabled for ReSukiSU:
 
 ```text
 CONFIG_MODULE_SIG_PROTECT
@@ -498,375 +100,210 @@ CONFIG_SVSMC
 CONFIG_SAMSUNG_PRODUCT_SHIP
 ```
 
-Not every kernel has every symbol. The workflow should not fail just because a symbol does not exist, but it should fail if one remains enabled when it should be disabled.
+`CONFIG_WERROR` is disabled so compiler-version warnings do not stop the
+build.
+
+The build **requires** these stock ABI options to stay enabled, because they
+control `struct module` and exported symbol CRCs used by the stock ramdisk
+modules:
+
+```text
+CONFIG_DEBUG_INFO=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_DEBUG_INFO_BTF_MODULES=y
+CONFIG_DEBUG_INFO_DWARF4=y
+CONFIG_MODULE_UNLOAD=y
+CONFIG_MODVERSIONS=y
+CONFIG_MODULE_SIG=y
+CONFIG_KALLSYMS_ALL=y
+CONFIG_LOCALVERSION_AUTO=y
+CONFIG_MODULE_SCMVERSION=y
+CONFIG_LOCALVERSION=""
+```
+
+If any of these changes, the stock ramdisk modules can fail to load with a
+`module_layout` CRC mismatch. `scripts/verify_build.py` checks for
+`0xbf88116a` in the built kernel to catch this.
+
+The build also fixes the `ifxdhd` Makefile include path for `O=` builds:
+
+```text
+-I$(src)/include/  →  -I$(srctree)/$(src)/include/
+```
+
+### 2.5 Boot repack and AVB
+
+1. `unpack_bootimg.py` unpacks `work/firmware/boot_stock.img`.
+2. The kernel is replaced with `dist/Image-ReSukiSU-R880` (gzip-compressed).
+3. `scripts/repack_boot.py` calls `mkbootimg.py` and appends the Samsung
+   `SEANDROIDENFORCE` page after the DTB, before the AVB footer.
+4. `avbtool.py add_hash_footer` signs `boot.img` with a fresh local RSA-4096
+   key, partition size `37748736`, rollback index `0`.
+5. `avbtool.py make_vbmeta_image` creates `vbmeta.img` with flags `3`
+   (verification and hashtree disabled at the top level), rollback index `0`,
+   and the boot hash descriptor.
+
+The watch bootloader must be unlocked; the resulting `vbmeta.img` is signed by
+a build-local key rather than Samsung's key.
+
+### 2.6 Packaging and verification
+
+- `boot.img` and `vbmeta.img` are LZ4-compressed with
+  `--content-size -B6 -9`. Brokkr requires the content-size field and a max
+  block size of 1 MiB; stock-like LZ4 headers are expected by NetOdin/Odin.
+- The AP tar is POSIX ustar with exactly `boot.img.lz4` and `vbmeta.img.lz4`.
+- `scripts/verify_build.py` validates the kernel banner, module CRC, ramdisk
+  bytes, image size, `SEANDROIDENFORCE`/`AVB0` placement, config options,
+  LZ4 frames, decoded payloads, and tar members.
 
 ---
 
-# 12. Run GitHub Actions
+## 3. Prerequisites
 
-Run the workflow manually with inputs like:
-
-```text
-resukisu_setup_url = https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh
-source_release_tag = source-tarballs
-firmware_release_tag = firmware-yourmodel-yourbuild
-```
-
-Expected release outputs:
-
-```text
-YOURMODEL_ReSukiSU_AP.tar
-YOURMODEL_ReSukiSU_AP.tar.md5
-Image-ReSukiSU-YOURMODEL
-resukisu.config
-SHA256SUMS.txt
-RELEASE_NOTES.txt
-```
+- GitHub repository admin/maintainer access to run the workflow.
+- Workflow permissions: the workflow requests `contents: write` so it can
+  publish a release.
+- GitHub Actions runners: `ubuntu-22.04` (the build uses `clang-14`,
+  `lld-14`, `gcc-aarch64-linux-gnu`, and `gcc-arm-linux-gnueabi`).
+- A release tag with the source tarballs and a release tag with the stock
+  firmware images (see the table in `README.md`).
+- `tools/avbtool.py` is vendored in this repository, so no network download
+  of `avbtool` is needed.
 
 ---
 
-# 13. Flashing notes
+## 4. Porting to another firmware or watch
 
-The test AP tar should contain only:
+### 4.1 Collect the target device values
 
-```text
-boot.img
-init_boot.img
-vbmeta.img
-```
-
-Recommended first flash file:
-
-```text
-YOURMODEL_ReSukiSU_AP.tar
-```
-
-Use `.tar.md5` only if your flashing tool requires it.
-
-If the watch shows:
-
-```text
-SW REV CHECK FAIL
-```
-
-check rollback index and firmware binary revision.
-
-If the watch shows a vbmeta verification failure, inspect:
+From the target watch:
 
 ```sh
-python3 avbtool.py info_image --image boot.img
-python3 avbtool.py info_image --image init_boot.img
-python3 avbtool.py info_image --image vbmeta.img
+getprop ro.product.model
+getprop ro.product.device
+getprop ro.product.name
+getprop ro.build.PDA
+getprop ro.build.version.release
+getprop ro.build.version.sdk
+getprop ro.boot.verifiedbootstate
+uname -r
+uname -m
 ```
+
+Also inspect the stock firmware with `avbtool` before changing the build:
+
+```sh
+python3 tools/avbtool.py info_image --image boot.img
+python3 tools/avbtool.py info_image --image vbmeta.img
+```
+
+Record:
+
+- exact firmware/build and kernel release;
+- whether `init_boot` exists (R880 has no `init_boot`);
+- boot partition size from `--partition_size` (do not guess);
+- stock rollback index (never lower it; a lower value can trigger
+  `SW REV CHECK FAIL`);
+- stock kernel compression and boot header/page size;
+- the stock ramdisk module `module_layout` CRC, if the target uses
+  `MODVERSIONS`/BTF.
+
+### 4.2 Files and constants to change
+
+Use this checklist when adapting the workflow to another device/firmware:
+
+1. **Workflow target names/inputs** — update the workflow name, input
+   descriptions/default `firmware_release_tag`, and `source-tarballs` asset
+   names if they differ.
+2. **Firmware tag** — upload stock `boot.img` and `vbmeta.img` to a new
+   prerelease (for example `firmware-r880-<build>`) and update the default
+   input.
+3. **Source tarballs** — update the filenames and the kernelversion expected
+   in `scripts/build_kernel.sh`. Keep the overlay extraction order
+   (`Kernel.tar.gz`, then the device/build tarball with
+   `--strip-components=1`).
+4. **Kernel config expectations** — update the checked config symbols and
+   sensor-hub options for the target's defconfig/stock boot config.
+5. **`.scmversion` / expected kernelrelease** — update both values in
+   `scripts/build_kernel.sh` and `EXPECTED_VERSION` in
+   `scripts/verify_build.py`.
+6. **ABI checks** — update the required/disabled config lists if the target's
+   stock kernel uses different options. Do not drop BTF/module-layout options
+   without checking stock ramdisk module compatibility.
+7. **Boot image layout** — if the target has `init_boot`, unpack/repack both
+   images; the R880 workflow only handles `boot.img`.
+8. **Partition size and rollback index** — update `BOOT_PART_SIZE` and
+   `STOCK_RB` in the workflow and in `scripts/verify_build.py` (and the
+   header-version/format checks if they differ).
+9. **Output names** — update `Image-ReSukiSU-*`, the AP tar/md5 names, release
+   tag/name, and `verify_build.py` paths.
+10. **Verify script** — update `EXPECTED_VERSION`, `BOOT_PART_SIZE`, the
+    module CRC bytes (if applicable), and expected config options.
+11. **Documentation** — update `README.md` and this guide's target table.
+
+### 4.3 Porting checklist
+
+- [ ] Source kernel tree reports the expected `kernelversion`.
+- [ ] Stock `boot.img` has the expected kernel tag and embedded config.
+- [ ] ReSukiSU `setup.sh` completes.
+- [ ] Required manual hooks apply without errors.
+- [ ] Config checks pass and expected kernelrelease matches.
+- [ ] Built kernel is gzip-compressed (or matches stock compression).
+- [ ] Ramdisk bytes match stock after repack.
+- [ ] `SEANDROIDENFORCE` is after DTB and before `AVB0` with valid alignment.
+- [ ] `vbmeta.img` and LZ4 frames pass `verify_build.py`.
+- [ ] AP tar has the expected members.
+- [ ] Stock restore images are kept for recovery before flashing.
 
 ---
 
-# 14. Verify root after boot
+## 5. Troubleshooting
 
-Install an ARM/ARMv7-compatible ReSukiSU Manager.
+### `ERROR: source kernelversion mismatch`
 
-Check kernel config:
+The extracted tree is not the expected 5.15.180 tree. Check the
+`source-tarballs` assets and that `R865FXXS2JZE1_kernel.tar.gz` is extracted
+over `Kernel.tar.gz` with `--strip-components=1`.
 
-```sh
-zcat /proc/config.gz 2>/dev/null | grep -Ei "CONFIG_KSU|CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_MULTI_MANAGER_SUPPORT"
-```
+### `ERROR: ... is not enabled` / `... is still enabled`
 
-If Manager shows:
+The stock `boot.img` is not the expected build, or `scripts/config` did not
+apply. Confirm the firmware release tag is `firmware-r880-jze1` and inspect
+`out_resukisu/.config`.
 
-```text
-Working
-Built-in
-```
+### `module_layout CRC 0xbf88116a not found`
 
-the kernel interface is working.
+A stock ABI option (especially `DEBUG_INFO_BTF_MODULES` or other BTF/module
+flags) changed. Re-check the ABI option list instead of disabling BTF.
 
----
+### `use of undeclared identifier 'fd'` in `fs/stat.c`
 
-# 15. Root shell commands
+A `fstat64` return hook was injected into the wrong function. The R880
+patcher deliberately skips `ksu_handle_fstat64_ret`; do not add it blindly.
 
-Normal `su` may not exist. Use `libksud.so`.
+### `SEANDROIDENFORCE` or AVB placement check fails
 
-## Non-spoofed manager
+The repacked boot image layout differs from stock. Check that
+`unpack_bootimg.py`/`mkbootimg.py` preserved the v2 header, page size 2048,
+ramdisk, and DTB, and that `repack_boot.py` appended the marker page.
 
-Use when package is:
+### LZ4/AP tar check fails
 
-```text
-com.resukisu.resukisu
-```
+Keep `lz4 --content-size -B6 -9` and the POSIX tar with exactly the two
+`.img.lz4` members. NetOdin/Brokkr reject plain images or plain LZ4 frames.
 
-```sh
-PKG=com.resukisu.resukisu
-LIB="$(dumpsys package "$PKG" | sed -n 's/.*legacyNativeLibraryDir=//p' | head -1)"
-KSUD="$LIB/arm/libksud.so"
+### Watch bootloops after flashing
 
-echo "KSUD=$KSUD"
-ls -l "$KSUD"
-
-"$KSUD" debug su -g
-```
-
-## Spoofed manager
-
-Use when package name is changed or unknown:
-
-```sh
-KSUD=""
-
-for PKG in $(pm list packages | cut -d: -f2); do
-  LIB="$(dumpsys package "$PKG" 2>/dev/null | sed -n 's/.*legacyNativeLibraryDir=//p' | head -1)"
-  [ -z "$LIB" ] && LIB="$(dumpsys package "$PKG" 2>/dev/null | sed -n 's/.*nativeLibraryDir=//p' | head -1)"
-
-  for CAND in "$LIB/arm/libksud.so" "$LIB/arm64/libksud.so" "$LIB/libksud.so"; do
-    if [ -x "$CAND" ]; then
-      KSUD="$CAND"
-      break 2
-    fi
-  done
-done
-
-echo "KSUD=$KSUD"
-ls -l "$KSUD"
-
-"$KSUD" debug su -g
-```
-
-If root works, prompt changes to:
-
-```text
-wise6bl:/ #
-```
-
-Test:
-
-```sh
-id
-whoami
-getenforce
-```
+Flash the stock `R880XXS2JZE1` `boot.img` and `vbmeta.img` in Download mode.
+Do not mix with R960 or JZC2 images. Then re-check the build logs before
+retrying.
 
 ---
 
-# 16. Installing modules
-
-Push a module ZIP:
-
-```sh
-adb push ModuleName.zip /sdcard/Download/ModuleName.zip
-```
-
-Enter root using the spoofed manager auto-detect method:
-
-```sh
-KSUD=""
-
-for PKG in $(pm list packages | cut -d: -f2); do
-  LIB="$(dumpsys package "$PKG" 2>/dev/null | sed -n 's/.*legacyNativeLibraryDir=//p' | head -1)"
-  [ -z "$LIB" ] && LIB="$(dumpsys package "$PKG" 2>/dev/null | sed -n 's/.*nativeLibraryDir=//p' | head -1)"
-
-  for CAND in "$LIB/arm/libksud.so" "$LIB/arm64/libksud.so" "$LIB/libksud.so"; do
-    if [ -x "$CAND" ]; then
-      KSUD="$CAND"
-      break 2
-    fi
-  done
-done
-
-"$KSUD" debug su -g
-```
-
-Install module from root shell:
-
-```sh
-MODZIP=/sdcard/Download/ModuleName.zip
-
-id
-"$KSUD" module install "$MODZIP"
-"$KSUD" module list
-sync
-reboot
-```
-
----
-
-# 17. Module commands
-
-List modules:
-
-```sh
-"$KSUD" module list
-```
-
-Install module:
-
-```sh
-"$KSUD" module install /sdcard/Download/ModuleName.zip
-```
-
-Disable module:
-
-```sh
-"$KSUD" module disable MODULE_ID
-```
-
-Enable module:
-
-```sh
-"$KSUD" module enable MODULE_ID
-```
-
-Uninstall module:
-
-```sh
-"$KSUD" module uninstall MODULE_ID
-```
-
-Run module action:
-
-```sh
-"$KSUD" module action MODULE_ID
-```
-
-Trigger service stages without reboot:
-
-```sh
-"$KSUD" post-fs-data
-"$KSUD" services
-"$KSUD" boot-completed
-```
-
-Many modules still require reboot to fully apply.
-
----
-
-# 18. Do not use a permanent su wrapper
-
-Do not create a module that overlays:
-
-```text
-/system/bin/su
-/system/xbin/su
-```
-
-On the SM-R960 bring-up, a permanent `su` wrapper could cause bootloops because it can run before the manager APK path and `libksud.so` are stable.
-
-Use:
-
-```sh
-"$KSUD" debug su -g
-```
-
-If a wrapper module was created, remove it from root shell:
-
-```sh
-rm -rf /data/adb/modules/resukisu_su_wrapper
-rm -rf /data/adb/modules_update/resukisu_su_wrapper
-sync
-reboot
-```
-
----
-
-# 19. Troubleshooting
-
-## Workflow cannot download avbtool
-
-Use retry/fallback logic or include:
-
-```text
-tools/avbtool.py
-```
-
-in your repo.
-
-## Build fails with only `Error 2`
-
-Capture full build log:
-
-```sh
-set +e
-make O=out_resukisu -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/dist/resukisu-build.log"
-BUILD_STATUS=${PIPESTATUS[0]}
-set -e
-
-if [ "$BUILD_STATUS" -ne 0 ]; then
-  grep -nEi "error:|fatal:|undefined reference|multiple definition|No such file|Permission denied|ld.lld|clang|modpost|make\[[0-9]+\]: \*\*\*" "$GITHUB_WORKSPACE/dist/resukisu-build.log" | tail -250 || true
-  tail -350 "$GITHUB_WORKSPACE/dist/resukisu-build.log" || true
-  exit "$BUILD_STATUS"
-fi
-```
-
-## Permission denied while patching source
-
-Samsung tarballs may extract read-only files.
-
-Add:
-
-```sh
-chmod -R u+rwX work/kernel
-```
-
-after extraction.
-
-## `module install` gives permission denied
-
-You are not root.
-
-Wrong:
-
-```text
-wise6bl:/ $
-```
-
-Correct:
-
-```text
-wise6bl:/ #
-```
-
-Enter root first:
-
-```sh
-"$KSUD" debug su -g
-```
-
-## `KSUD=/lib/arm/libksud.so`
-
-Manager package was not found. Use the spoofed-manager auto-detect block.
-
-## Seccomp / SIGSYS manager crash
-
-Some manager builds crash on Samsung Wear OS with:
-
-```text
-Fatal signal 31 (SIGSYS), code 1 (SYS_SECCOMP)
-```
-
-Use a manager build compatible with Samsung Wear OS ARM/ARMv7, or call `libksud.so` directly.
-
----
-
-# 20. Porting checklist
-
-Before flashing your forked build, confirm:
-
-- [ ] Bootloader is unlocked.
-- [ ] Firmware matches the watch.
-- [ ] Samsung Open Source package matches or is closest available.
-- [ ] Stock `boot.img`, `init_boot.img`, and `vbmeta.img` are from the same firmware.
-- [ ] Defconfig is correct.
-- [ ] `LOCALVERSION` matches `uname -r`.
-- [ ] Partition sizes are correct.
-- [ ] Rollback index is correct.
-- [ ] Android version and security patch props are correct.
-- [ ] AP tar contains only `boot.img`, `init_boot.img`, and `vbmeta.img`.
-- [ ] ReSukiSU Manager supports the watch ABI.
-- [ ] Stock firmware is ready for recovery.
-- [ ] You understand how to remove bad modules if a module causes bootloop.
-
----
-
-# License
-
-Kernel-side work and patches should remain **GPL-2.0-only**, matching the Linux/Samsung kernel source.
-
-Third-party components such as ReSukiSU remain under their original upstream licenses.
+## 6. Safety
+
+- Unlocking the bootloader trips Knox/warranty state.
+- Do not take OTA updates while rooted; they can replace the boot image or
+  change AVB/kernel expectations.
+- Never flash another model's or another firmware version's boot/vbmeta.
+- Keep a stock restore image for the exact firmware on hand at all times.
